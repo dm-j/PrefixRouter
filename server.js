@@ -22,111 +22,35 @@ function apiKeyFor(rule, endpoint) {
   return undefined;
 }
 
-async function handleMessages(req, res, config) {
-  const raw = await readBody(req);
-  const body = JSON.parse(raw);
+// Every request (messages, embeddings, or any other JSON body carrying a
+// "model") is routed the same way: find the rule, resolve its endpoint.
+function route(body, config) {
   const rule = findRule(config.rules, body.model);
-  if (!rule) {
-    res.writeHead(400, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: { message: `No routing rule matches model "${body.model}"` } }));
-    return;
-  }
+  if (!rule) return { error: `No routing rule matches model "${body.model}"` };
   const endpoint = resolveEndpoint(config, rule);
-  if (!endpoint) {
-    res.writeHead(500, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: { message: `Rule "${rule.match}" references unknown endpoint "${rule.endpoint}"` } }));
-    return;
-  }
-  const upModel = upstreamModel(rule, body.model);
-  const apiKey = apiKeyFor(rule, endpoint);
-
-  const shape = resolveShape(endpoint);
-  if (!shape) {
-    res.writeHead(500, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: { message: `Endpoint "${rule.endpoint}" has no supported shape (accepts: ${endpoint.shapes.join(", ")})` } }));
-    return;
-  }
-
-  if (shape === "anthropic") {
-    const upstreamBody = { ...body, model: upModel };
-    const headers = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
-    if (apiKey) headers["x-api-key"] = apiKey;
-    const upstream = await fetch(`${endpoint.target}/v1/messages`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(upstreamBody),
-    });
-    res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json" });
-    if (upstream.body) {
-      for await (const chunk of upstream.body) res.write(chunk);
-    }
-    res.end();
-    return;
-  }
-
-  if (shape === "openai") {
-    const oaBody = toOpenAIRequest(body, upModel);
-    const headers = { "content-type": "application/json" };
-    if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
-    const upstream = await fetch(`${endpoint.target}/v1/chat/completions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(oaBody),
-    });
-
-    if (!oaBody.stream) {
-      const oaJson = await upstream.json();
-      const anthropicJson = toAnthropicResponse(oaJson, body.model);
-      res.writeHead(upstream.status, { "content-type": "application/json" });
-      res.end(JSON.stringify(anthropicJson));
-      return;
-    }
-
-    res.writeHead(upstream.status, { "content-type": "text/event-stream" });
-    const translator = createStreamTranslator(body.model, `msg_${crypto.randomUUID()}`);
-    let buf = "";
-    for await (const chunk of upstream.body) {
-      buf += Buffer.from(chunk).toString("utf8");
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) !== -1) {
-        const frame = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        const line = frame.split("\n").find((l) => l.startsWith("data: "));
-        if (!line) continue;
-        const data = line.slice(6);
-        if (data === "[DONE]") continue;
-        const events = translator.next(JSON.parse(data));
-        for (const e of events) res.write(e);
-      }
-    }
-    for (const e of translator.finish()) res.write(e);
-    res.end();
-    return;
-  }
+  if (!endpoint) return { error: `Rule "${rule.match}" references unknown endpoint "${rule.endpoint}"` };
+  return { rule, endpoint };
 }
 
-// Embeddings have only one real shape (OpenAI's {model, input}), so there's no
-// translation to do -- just resolve the rule/endpoint/credentials and forward.
-async function handleEmbeddings(req, res, config) {
-  const raw = await readBody(req);
-  const body = JSON.parse(raw);
-  const rule = findRule(config.rules, body.model);
-  if (!rule) {
-    res.writeHead(400, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: { message: `No routing rule matches model "${body.model}"` } }));
-    return;
-  }
-  const endpoint = resolveEndpoint(config, rule);
-  if (!endpoint) {
-    res.writeHead(500, { "content-type": "application/json" });
-    res.end(JSON.stringify({ error: { message: `Rule "${rule.match}" references unknown endpoint "${rule.endpoint}"` } }));
-    return;
-  }
+function sendError(res, status, message) {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: { message } }));
+}
+
+// Forwards a request body as-is to the same path on the resolved endpoint, no
+// shape translation -- for anything where the wire format already matches
+// (embeddings, Anthropic-shape /v1/messages, or any other API path).
+async function forward(req, res, path, body, rule, endpoint) {
   const upModel = upstreamModel(rule, body.model);
   const apiKey = apiKeyFor(rule, endpoint);
   const headers = { "content-type": "application/json" };
-  if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
-  const upstream = await fetch(`${endpoint.target}/v1/embeddings`, {
+  if (endpoint.shapes.includes("anthropic")) {
+    headers["anthropic-version"] = "2023-06-01";
+    if (apiKey) headers["x-api-key"] = apiKey;
+  } else if (apiKey) {
+    headers["authorization"] = `Bearer ${apiKey}`;
+  }
+  const upstream = await fetch(`${endpoint.target}${path}`, {
     method: "POST",
     headers,
     body: JSON.stringify({ ...body, model: upModel }),
@@ -138,11 +62,71 @@ async function handleEmbeddings(req, res, config) {
   res.end();
 }
 
+async function handleMessages(req, res, config) {
+  const body = JSON.parse(await readBody(req));
+  const { rule, endpoint, error } = route(body, config);
+  if (error) return sendError(res, rule ? 500 : 400, error);
+
+  const shape = resolveShape(endpoint);
+  if (!shape) return sendError(res, 500, `Endpoint "${rule.endpoint}" has no supported shape (accepts: ${endpoint.shapes.join(", ")})`);
+
+  if (shape === "anthropic") return forward(req, res, "/v1/messages", body, rule, endpoint);
+
+  // shape === "openai": Anthropic <-> OpenAI translation needed both ways
+  const upModel = upstreamModel(rule, body.model);
+  const apiKey = apiKeyFor(rule, endpoint);
+  const oaBody = toOpenAIRequest(body, upModel);
+  const headers = { "content-type": "application/json" };
+  if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
+  const upstream = await fetch(`${endpoint.target}/v1/chat/completions`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(oaBody),
+  });
+
+  if (!oaBody.stream) {
+    const oaJson = await upstream.json();
+    const anthropicJson = toAnthropicResponse(oaJson, body.model);
+    res.writeHead(upstream.status, { "content-type": "application/json" });
+    res.end(JSON.stringify(anthropicJson));
+    return;
+  }
+
+  res.writeHead(upstream.status, { "content-type": "text/event-stream" });
+  const translator = createStreamTranslator(body.model, `msg_${crypto.randomUUID()}`);
+  let buf = "";
+  for await (const chunk of upstream.body) {
+    buf += Buffer.from(chunk).toString("utf8");
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) !== -1) {
+      const frame = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      const line = frame.split("\n").find((l) => l.startsWith("data: "));
+      if (!line) continue;
+      const data = line.slice(6);
+      if (data === "[DONE]") continue;
+      const events = translator.next(JSON.parse(data));
+      for (const e of events) res.write(e);
+    }
+  }
+  for (const e of translator.finish()) res.write(e);
+  res.end();
+}
+
+// Anything besides /v1/messages (embeddings, rerank, or any future API path a
+// provider adds) has no translation defined -- route it and forward as-is.
+async function handleGeneric(req, res, config) {
+  const body = JSON.parse(await readBody(req));
+  const { rule, endpoint, error } = route(body, config);
+  if (error) return sendError(res, rule ? 500 : 400, error);
+  return forward(req, res, req.url, body, rule, endpoint);
+}
+
 export function startServer(port) {
   const server = http.createServer(async (req, res) => {
-    if (req.method === "POST" && (req.url === "/v1/messages" || req.url === "/v1/embeddings")) {
+    if (req.method === "POST") {
       const config = loadConfig();
-      const handler = req.url === "/v1/messages" ? handleMessages : handleEmbeddings;
+      const handler = req.url === "/v1/messages" ? handleMessages : handleGeneric;
       try {
         await handler(req, res, config);
       } catch (err) {
