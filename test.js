@@ -1,5 +1,6 @@
 import assert from "node:assert";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/match.js";
@@ -107,6 +108,94 @@ assert.ok(e4.includes("message_stop"));
   const loadedFromDefault = loadConfig();
   assert.ok(loadedFromDefault.endpoints.anthropic);
   assert.ok(loadedFromDefault.endpoints.openai);
+  fs.unlinkSync(tmp);
+}
+
+// server.js streaming self-check: proves both stream paths deliver chunks
+// incrementally (not buffered) against fake upstreams, no live network needed.
+{
+  function fakeUpstream(path, frames) {
+    return new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        if (req.url !== path) {
+          res.writeHead(404);
+          return res.end();
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        let i = 0;
+        const sendNext = () => {
+          if (i >= frames.length) return res.end();
+          res.write(frames[i++]);
+          setTimeout(sendNext, 15); // spaced out so chunks can't coalesce into one TCP read
+        };
+        sendNext();
+      });
+      server.listen(0, () => resolve(server));
+    });
+  }
+
+  function streamRequest(port, body) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { port, path: "/v1/messages", method: "POST", headers: { "content-type": "application/json" } },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c.toString("utf8")));
+          res.on("end", () => resolve(chunks));
+        }
+      );
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
+    });
+  }
+
+  const anthropicUpstream = await fakeUpstream(
+    "/v1/messages",
+    [
+      `event: message_start\ndata: {"type":"message_start"}\n\n`,
+      `event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}\n\n`,
+      `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+    ]
+  );
+  const openaiUpstream = await fakeUpstream("/v1/chat/completions", [
+    `data: {"choices":[{"delta":{"content":"hi "}}]}\n\n`,
+    `data: {"choices":[{"delta":{"content":"there"},"finish_reason":"stop"}]}\n\n`,
+    `data: [DONE]\n\n`,
+  ]);
+
+  const tmp = path.join(os.tmpdir(), `prefixrouter-stream-test-${process.pid}.json`);
+  process.env.PREFIXROUTER_CONFIG = tmp;
+  const { saveConfig } = await import("./lib/config.js");
+  saveConfig({
+    port: 0,
+    endpoints: {
+      passthrough: { target: `http://localhost:${anthropicUpstream.address().port}`, shapes: ["anthropic"] },
+      translated: { target: `http://localhost:${openaiUpstream.address().port}`, shapes: ["openai"] },
+    },
+    rules: [
+      { match: "pass/*", endpoint: "passthrough", stripPrefix: true },
+      { match: "trans/*", endpoint: "translated", stripPrefix: true },
+    ],
+  });
+
+  const { startServer } = await import("./server.js");
+  const routerServer = startServer(0);
+  await new Promise((resolve) => routerServer.on("listening", resolve));
+  const routerPort = routerServer.address().port;
+
+  const passChunks = await streamRequest(routerPort, { model: "pass/x", stream: true, messages: [] });
+  assert.ok(passChunks.length > 1, "anthropic-shape passthrough should arrive in multiple chunks, not buffered");
+  assert.ok(passChunks.join("").includes("message_stop"));
+
+  const transChunks = await streamRequest(routerPort, { model: "trans/x", stream: true, messages: [] });
+  assert.ok(transChunks.length > 1, "openai-shape translated stream should arrive in multiple chunks, not buffered");
+  const transJoined = transChunks.join("");
+  assert.ok(transJoined.includes("content_block_delta"));
+  assert.ok(transJoined.includes("message_stop"));
+
+  routerServer.close();
+  anthropicUpstream.close();
+  openaiUpstream.close();
   fs.unlinkSync(tmp);
 }
 
