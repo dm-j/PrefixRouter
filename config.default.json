@@ -3,17 +3,17 @@
   "endpoints": {
     "anthropic": {
       "target": "https://api.anthropic.com",
-      "format": "anthropic",
+      "shapes": ["anthropic"],
       "apiKeyEnv": "ANTHROPIC_API_KEY"
     },
     "openai": {
       "target": "https://api.openai.com",
-      "format": "openai",
+      "shapes": ["openai"],
       "apiKeyEnv": "OPENAI_API_KEY"
     },
     "ollama": {
       "target": "http://localhost:11434",
-      "format": "openai"
+      "shapes": ["anthropic", "openai"]
     }
   },
   "rules": [

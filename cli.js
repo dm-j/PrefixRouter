@@ -31,7 +31,7 @@ switch (cmd) {
     console.log("Endpoints:");
     for (const [name, e] of Object.entries(config.endpoints || {})) {
       console.log(
-        `  ${name.padEnd(12)} -> ${e.target}  [${e.format}]${e.apiKeyEnv ? `  key=${e.apiKeyEnv}` : ""}`
+        `  ${name.padEnd(12)} -> ${e.target}  [${e.shapes.join(",")}]${e.apiKeyEnv ? `  key=${e.apiKeyEnv}` : ""}`
       );
     }
     console.log("\nRules (checked in this order, first match wins):");
@@ -48,14 +48,14 @@ switch (cmd) {
   case "endpoint": {
     const config = loadConfig();
     if (sub === "add") {
-      if (!flags.name || !flags.target || !flags.format) {
-        console.error("Usage: prefixrouter endpoint add --name <name> --target <url> --format <anthropic|openai> [--api-key-env NAME] [--api-key KEY]");
+      if (!flags.name || !flags.target || !flags.shapes) {
+        console.error("Usage: prefixrouter endpoint add --name <name> --target <url> --shapes <anthropic|openai|anthropic,openai> [--api-key-env NAME] [--api-key KEY]");
         process.exit(1);
       }
       config.endpoints = config.endpoints || {};
       config.endpoints[flags.name] = {
         target: flags.target,
-        format: flags.format,
+        shapes: flags.shapes.split(",").map((s) => s.trim()),
         ...(flags["api-key-env"] ? { apiKeyEnv: flags["api-key-env"] } : {}),
         ...(flags["api-key"] ? { apiKey: flags["api-key"] } : {}),
       };
@@ -124,7 +124,7 @@ switch (cmd) {
 Usage:
   prefixrouter serve [--port 8787]
   prefixrouter list
-  prefixrouter endpoint add --name <name> --target <url> --format <anthropic|openai> [--api-key-env NAME] [--api-key KEY]
+  prefixrouter endpoint add --name <name> --target <url> --shapes <anthropic|openai|anthropic,openai> [--api-key-env NAME] [--api-key KEY]
   prefixrouter endpoint remove --name <name>
   prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]
   prefixrouter remove --match <pattern>
@@ -137,5 +137,9 @@ Model name sent upstream (pick at most one, else the model is passed through unc
   --strip-prefix          "foo/bar" -> "bar"
   --replace-prefix STR    "foo/bar" -> "STRbar"
   --rewrite-model NAME    always send exactly "NAME"
+
+Requests arrive Anthropic-shaped. An endpoint's --shapes lists which shapes it
+accepts natively; if "anthropic" is among them the request is forwarded as-is,
+otherwise it's converted to "openai" (the only other shape supported).
 Set ANTHROPIC_BASE_URL=http://localhost:8787 in NanoClaw to route through this server.`);
 }

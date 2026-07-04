@@ -2,14 +2,14 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { findRule, upstreamModel, resolveEndpoint } from "./lib/match.js";
+import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 
 const config = {
   endpoints: {
-    anthropic: { target: "https://api.anthropic.com", format: "anthropic" },
-    ollama: { target: "http://localhost:11434", format: "openai" },
-    special: { target: "http://special", format: "openai" },
+    anthropic: { target: "https://api.anthropic.com", shapes: ["anthropic"] },
+    ollama: { target: "http://localhost:11434", shapes: ["anthropic", "openai"] },
+    special: { target: "http://special", shapes: ["openai"] },
   },
   rules: [
     // more specific rule listed first: it must win even though "ollama/*" also matches
@@ -30,6 +30,12 @@ const shadowed = [config.rules[1], config.rules[0]]; // ollama/* before ollama/s
 assert.strictEqual(resolveEndpoint(config, findRule(shadowed, "ollama/special")).target, "http://localhost:11434");
 
 assert.strictEqual(upstreamModel(config.rules[1], "ollama/kimi-k2.6:cloud"), "kimi-k2.6:cloud");
+
+// resolveShape: prefer anthropic (no conversion) when accepted, else openai, else null
+assert.strictEqual(resolveShape({ shapes: ["anthropic"] }), "anthropic");
+assert.strictEqual(resolveShape({ shapes: ["openai"] }), "openai");
+assert.strictEqual(resolveShape({ shapes: ["anthropic", "openai"] }), "anthropic");
+assert.strictEqual(resolveShape({ shapes: [] }), null);
 
 // upstreamModel: the four prefix-handling modes
 assert.strictEqual(upstreamModel({ match: "foo/*" }, "foo/bar"), "foo/bar"); // none

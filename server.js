@@ -1,7 +1,7 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import { loadConfig } from "./lib/config.js";
-import { findRule, upstreamModel, resolveEndpoint } from "./lib/match.js";
+import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 
 function readBody(req) {
@@ -40,7 +40,14 @@ async function handleMessages(req, res, config) {
   const upModel = upstreamModel(rule, body.model);
   const apiKey = apiKeyFor(rule, endpoint);
 
-  if (endpoint.format === "anthropic") {
+  const shape = resolveShape(endpoint);
+  if (!shape) {
+    res.writeHead(500, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `Endpoint "${rule.endpoint}" has no supported shape (accepts: ${endpoint.shapes.join(", ")})` } }));
+    return;
+  }
+
+  if (shape === "anthropic") {
     const upstreamBody = { ...body, model: upModel };
     const headers = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
     if (apiKey) headers["x-api-key"] = apiKey;
@@ -57,7 +64,7 @@ async function handleMessages(req, res, config) {
     return;
   }
 
-  if (endpoint.format === "openai") {
+  if (shape === "openai") {
     const oaBody = toOpenAIRequest(body, upModel);
     const headers = { "content-type": "application/json" };
     if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
@@ -96,9 +103,6 @@ async function handleMessages(req, res, config) {
     res.end();
     return;
   }
-
-  res.writeHead(500, { "content-type": "application/json" });
-  res.end(JSON.stringify({ error: { message: `Unknown format "${endpoint.format}" for endpoint "${rule.endpoint}"` } }));
 }
 
 export function startServer(port) {
