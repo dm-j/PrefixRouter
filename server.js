@@ -1,0 +1,110 @@
+import http from "node:http";
+import crypto from "node:crypto";
+import { loadConfig } from "./lib/config.js";
+import { findRule, upstreamModel } from "./lib/match.js";
+import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function apiKeyFor(rule) {
+  return rule.apiKeyEnv ? process.env[rule.apiKeyEnv] : undefined;
+}
+
+async function handleMessages(req, res, config) {
+  const raw = await readBody(req);
+  const body = JSON.parse(raw);
+  const rule = findRule(config.rules, body.model);
+  if (!rule) {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `No routing rule matches model "${body.model}"` } }));
+    return;
+  }
+  const upModel = upstreamModel(rule, body.model);
+  const apiKey = apiKeyFor(rule);
+
+  if (rule.format === "anthropic") {
+    const upstreamBody = { ...body, model: upModel };
+    const headers = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
+    if (apiKey) headers["x-api-key"] = apiKey;
+    const upstream = await fetch(`${rule.target}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(upstreamBody),
+    });
+    res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json" });
+    if (upstream.body) {
+      for await (const chunk of upstream.body) res.write(chunk);
+    }
+    res.end();
+    return;
+  }
+
+  if (rule.format === "openai") {
+    const oaBody = toOpenAIRequest(body, upModel);
+    const headers = { "content-type": "application/json" };
+    if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
+    const upstream = await fetch(`${rule.target}/v1/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(oaBody),
+    });
+
+    if (!oaBody.stream) {
+      const oaJson = await upstream.json();
+      const anthropicJson = toAnthropicResponse(oaJson, body.model);
+      res.writeHead(upstream.status, { "content-type": "application/json" });
+      res.end(JSON.stringify(anthropicJson));
+      return;
+    }
+
+    res.writeHead(upstream.status, { "content-type": "text/event-stream" });
+    const translator = createStreamTranslator(body.model, `msg_${crypto.randomUUID()}`);
+    let buf = "";
+    for await (const chunk of upstream.body) {
+      buf += Buffer.from(chunk).toString("utf8");
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const frame = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const line = frame.split("\n").find((l) => l.startsWith("data: "));
+        if (!line) continue;
+        const data = line.slice(6);
+        if (data === "[DONE]") continue;
+        const events = translator.next(JSON.parse(data));
+        for (const e of events) res.write(e);
+      }
+    }
+    for (const e of translator.finish()) res.write(e);
+    res.end();
+    return;
+  }
+
+  res.writeHead(500, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: { message: `Unknown format "${rule.format}" for rule "${rule.match}"` } }));
+}
+
+export function startServer(port) {
+  const server = http.createServer(async (req, res) => {
+    if (req.method === "POST" && req.url === "/v1/messages") {
+      const config = loadConfig();
+      try {
+        await handleMessages(req, res, config);
+      } catch (err) {
+        if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: err.message } }));
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.listen(port, () => console.log(`PrefixRouter listening on http://localhost:${port}`));
+  return server;
+}

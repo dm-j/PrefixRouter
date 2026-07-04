@@ -1,0 +1,19 @@
+{
+  "port": 8787,
+  "rules": [
+    {
+      "match": "anthropic/*",
+      "target": "https://api.anthropic.com",
+      "format": "anthropic",
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "stripPrefix": true
+    },
+    {
+      "match": "ollama/*",
+      "target": "http://localhost:11434",
+      "format": "openai",
+      "apiKeyEnv": null,
+      "stripPrefix": true
+    }
+  ]
+}

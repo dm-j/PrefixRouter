@@ -1,0 +1,13 @@
+{
+  "name": "prefixrouter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "prefixrouter": "./cli.js"
+  },
+  "scripts": {
+    "serve": "HTTPS_PROXY=http://127.0.0.1:10254 node --use-env-proxy cli.js serve",
+    "test": "node test.js"
+  }
+}
