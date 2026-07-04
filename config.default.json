@@ -10,10 +10,15 @@
       "target": "https://api.openai.com",
       "format": "openai",
       "apiKeyEnv": "OPENAI_API_KEY"
+    },
+    "ollama": {
+      "target": "http://localhost:11434",
+      "format": "openai"
     }
   },
   "rules": [
     { "match": "anthropic/*", "endpoint": "anthropic", "stripPrefix": true },
-    { "match": "openai/*", "endpoint": "openai", "stripPrefix": true }
+    { "match": "openai/*", "endpoint": "openai", "stripPrefix": true },
+    { "match": "ollama/*", "endpoint": "ollama", "stripPrefix": true }
   ]
 }
