@@ -105,12 +105,46 @@ async function handleMessages(req, res, config) {
   }
 }
 
+// Embeddings have only one real shape (OpenAI's {model, input}), so there's no
+// translation to do -- just resolve the rule/endpoint/credentials and forward.
+async function handleEmbeddings(req, res, config) {
+  const raw = await readBody(req);
+  const body = JSON.parse(raw);
+  const rule = findRule(config.rules, body.model);
+  if (!rule) {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `No routing rule matches model "${body.model}"` } }));
+    return;
+  }
+  const endpoint = resolveEndpoint(config, rule);
+  if (!endpoint) {
+    res.writeHead(500, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `Rule "${rule.match}" references unknown endpoint "${rule.endpoint}"` } }));
+    return;
+  }
+  const upModel = upstreamModel(rule, body.model);
+  const apiKey = apiKeyFor(rule, endpoint);
+  const headers = { "content-type": "application/json" };
+  if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
+  const upstream = await fetch(`${endpoint.target}/v1/embeddings`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ...body, model: upModel }),
+  });
+  res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json" });
+  if (upstream.body) {
+    for await (const chunk of upstream.body) res.write(chunk);
+  }
+  res.end();
+}
+
 export function startServer(port) {
   const server = http.createServer(async (req, res) => {
-    if (req.method === "POST" && req.url === "/v1/messages") {
+    if (req.method === "POST" && (req.url === "/v1/messages" || req.url === "/v1/embeddings")) {
       const config = loadConfig();
+      const handler = req.url === "/v1/messages" ? handleMessages : handleEmbeddings;
       try {
-        await handleMessages(req, res, config);
+        await handler(req, res, config);
       } catch (err) {
         if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { message: err.message } }));
