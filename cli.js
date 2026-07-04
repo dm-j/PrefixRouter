@@ -5,7 +5,7 @@ import { startServer } from "./server.js";
 function parseFlags(argv) {
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i].startsWith("--")) {
+    if (argv[i] && argv[i].startsWith("--")) {
       const key = argv[i].slice(2);
       const val = argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[++i] : true;
       flags[key] = val;
@@ -14,8 +14,9 @@ function parseFlags(argv) {
   return flags;
 }
 
-const [, , cmd, ...rest] = process.argv;
-const flags = parseFlags(rest);
+const [, , cmd, sub, ...rest] = process.argv;
+const isEndpointCmd = cmd === "endpoint";
+const flags = parseFlags(isEndpointCmd ? rest : [sub, ...rest]);
 
 switch (cmd) {
   case "serve": {
@@ -27,32 +28,77 @@ switch (cmd) {
   case "list": {
     const config = loadConfig();
     console.log(`Config: ${CONFIG_PATH}\n`);
-    for (const r of config.rules) {
+    console.log("Endpoints:");
+    for (const [name, e] of Object.entries(config.endpoints || {})) {
       console.log(
-        `${r.match.padEnd(20)} -> ${r.target}  [${r.format}]${r.apiKeyEnv ? `  key=${r.apiKeyEnv}` : ""}${
-          r.stripPrefix ? "  stripPrefix" : ""
+        `  ${name.padEnd(12)} -> ${e.target}  [${e.format}]${e.apiKeyEnv ? `  key=${e.apiKeyEnv}` : ""}`
+      );
+    }
+    console.log("\nRules (checked in this order, first match wins):");
+    config.rules.forEach((r, i) => {
+      console.log(
+        `  ${i + 1}. ${r.match.padEnd(20)} -> ${r.endpoint}${r.stripPrefix ? "  stripPrefix" : ""}${
+          r.rewriteModel ? `  rewriteModel=${r.rewriteModel}` : ""
         }`
       );
+    });
+    break;
+  }
+
+  case "endpoint": {
+    const config = loadConfig();
+    if (sub === "add") {
+      if (!flags.name || !flags.target || !flags.format) {
+        console.error("Usage: prefixrouter endpoint add --name <name> --target <url> --format <anthropic|openai> [--api-key-env NAME] [--api-key KEY]");
+        process.exit(1);
+      }
+      config.endpoints = config.endpoints || {};
+      config.endpoints[flags.name] = {
+        target: flags.target,
+        format: flags.format,
+        ...(flags["api-key-env"] ? { apiKeyEnv: flags["api-key-env"] } : {}),
+        ...(flags["api-key"] ? { apiKey: flags["api-key"] } : {}),
+      };
+      saveConfig(config);
+      console.log(`Added/updated endpoint "${flags.name}"`);
+    } else if (sub === "remove") {
+      if (!flags.name) {
+        console.error("Usage: prefixrouter endpoint remove --name <name>");
+        process.exit(1);
+      }
+      const existed = flags.name in (config.endpoints || {});
+      delete config.endpoints?.[flags.name];
+      saveConfig(config);
+      console.log(existed ? `Removed endpoint "${flags.name}"` : "No endpoint by that name.");
+    } else {
+      console.error("Usage: prefixrouter endpoint <add|remove> ...");
+      process.exit(1);
     }
     break;
   }
 
   case "add": {
-    if (!flags.match || !flags.target || !flags.format) {
-      console.error("Usage: prefixrouter add --match <pattern> --target <url> --format <anthropic|openai> [--api-key-env NAME] [--strip-prefix] [--rewrite-model NAME]");
+    if (!flags.match || !flags.endpoint) {
+      console.error("Usage: prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix] [--rewrite-model NAME]");
       process.exit(1);
     }
     const config = loadConfig();
+    if (!config.endpoints?.[flags.endpoint]) {
+      console.error(`No endpoint named "${flags.endpoint}". Create it first with "prefixrouter endpoint add".`);
+      process.exit(1);
+    }
     const rule = {
       match: flags.match,
-      target: flags.target,
-      format: flags.format,
-      apiKeyEnv: flags["api-key-env"] || null,
+      endpoint: flags.endpoint,
       stripPrefix: !!flags["strip-prefix"],
       ...(flags["rewrite-model"] ? { rewriteModel: flags["rewrite-model"] } : {}),
     };
-    config.rules = config.rules.filter((r) => r.match !== rule.match);
-    config.rules.push(rule);
+    const existingIndex = config.rules.findIndex((r) => r.match === rule.match);
+    if (existingIndex === -1) {
+      config.rules.push(rule); // new rules are lowest priority by default; reorder in config.json if needed
+    } else {
+      config.rules[existingIndex] = rule;
+    }
     saveConfig(config);
     console.log(`Added/updated rule for "${rule.match}"`);
     break;
@@ -77,9 +123,13 @@ switch (cmd) {
 Usage:
   prefixrouter serve [--port 8787]
   prefixrouter list
-  prefixrouter add --match <pattern> --target <url> --format <anthropic|openai> [--api-key-env NAME] [--strip-prefix] [--rewrite-model NAME]
+  prefixrouter endpoint add --name <name> --target <url> --format <anthropic|openai> [--api-key-env NAME] [--api-key KEY]
+  prefixrouter endpoint remove --name <name>
+  prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix] [--rewrite-model NAME]
   prefixrouter remove --match <pattern>
 
 Patterns: exact model name ("ollama/kimi-k2.6:cloud") or prefix wildcard ("anthropic/*").
+Rules are matched in config order (top to bottom); the first match wins, so put
+more specific rules above broader ones. Reorder rules by editing config.json directly.
 Set ANTHROPIC_BASE_URL=http://localhost:8787 in NanoClaw to route through this server.`);
 }

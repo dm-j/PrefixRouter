@@ -2,22 +2,34 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { findRule, upstreamModel } from "./lib/match.js";
+import { findRule, upstreamModel, resolveEndpoint } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 
-const rules = [
-  { match: "anthropic/*", target: "https://api.anthropic.com", format: "anthropic", stripPrefix: true },
-  { match: "ollama/*", target: "http://localhost:11434", format: "openai", stripPrefix: true },
-  { match: "ollama/special", target: "http://special", format: "openai", stripPrefix: true },
-];
+const config = {
+  endpoints: {
+    anthropic: { target: "https://api.anthropic.com", format: "anthropic" },
+    ollama: { target: "http://localhost:11434", format: "openai" },
+    special: { target: "http://special", format: "openai" },
+  },
+  rules: [
+    // more specific rule listed first: it must win even though "ollama/*" also matches
+    { match: "ollama/special", endpoint: "special", stripPrefix: true },
+    { match: "ollama/*", endpoint: "ollama", stripPrefix: true },
+    { match: "anthropic/*", endpoint: "anthropic", stripPrefix: true },
+  ],
+};
 
-// most-specific match wins
-assert.strictEqual(findRule(rules, "ollama/special").target, "http://special");
-assert.strictEqual(findRule(rules, "ollama/kimi-k2.6:cloud").target, "http://localhost:11434");
-assert.strictEqual(findRule(rules, "anthropic/sonnet").target, "https://api.anthropic.com");
-assert.strictEqual(findRule(rules, "nope/x"), null);
+// first matching rule (config order) wins, not longest-prefix
+assert.strictEqual(resolveEndpoint(config, findRule(config.rules, "ollama/special")).target, "http://special");
+assert.strictEqual(resolveEndpoint(config, findRule(config.rules, "ollama/kimi-k2.6:cloud")).target, "http://localhost:11434");
+assert.strictEqual(resolveEndpoint(config, findRule(config.rules, "anthropic/sonnet")).target, "https://api.anthropic.com");
+assert.strictEqual(findRule(config.rules, "nope/x"), null);
 
-assert.strictEqual(upstreamModel(rules[1], "ollama/kimi-k2.6:cloud"), "kimi-k2.6:cloud");
+// order matters: if the broad rule came first, it would shadow the specific one
+const shadowed = [config.rules[1], config.rules[0]]; // ollama/* before ollama/special
+assert.strictEqual(resolveEndpoint(config, findRule(shadowed, "ollama/special")).target, "http://localhost:11434");
+
+assert.strictEqual(upstreamModel(config.rules[1], "ollama/kimi-k2.6:cloud"), "kimi-k2.6:cloud");
 
 // request translation: text + tool_result round trip
 const oaReq = toOpenAIRequest(
@@ -73,10 +85,16 @@ assert.ok(e4.includes("message_stop"));
   const tmp = path.join(os.tmpdir(), `prefixrouter-test-${process.pid}.json`);
   process.env.PREFIXROUTER_CONFIG = tmp;
   const { loadConfig, saveConfig } = await import("./lib/config.js");
-  saveConfig({ port: 1234, rules: [{ match: "a/*", target: "http://x", format: "openai" }] });
+  saveConfig({ port: 1234, endpoints: {}, rules: [{ match: "a/*", endpoint: "x" }] });
   const loaded = loadConfig();
   assert.strictEqual(loaded.port, 1234);
   assert.strictEqual(loaded.rules[0].match, "a/*");
+  fs.unlinkSync(tmp);
+
+  // missing config.json is auto-provisioned from config.default.json
+  const loadedFromDefault = loadConfig();
+  assert.ok(loadedFromDefault.endpoints.anthropic);
+  assert.ok(loadedFromDefault.endpoints.openai);
   fs.unlinkSync(tmp);
 }
 

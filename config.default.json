@@ -1,19 +1,19 @@
 {
   "port": 8787,
-  "rules": [
-    {
-      "match": "anthropic/*",
+  "endpoints": {
+    "anthropic": {
       "target": "https://api.anthropic.com",
       "format": "anthropic",
-      "apiKeyEnv": "ANTHROPIC_API_KEY",
-      "stripPrefix": true
+      "apiKeyEnv": "ANTHROPIC_API_KEY"
     },
-    {
-      "match": "openai/*",
+    "openai": {
       "target": "https://api.openai.com",
       "format": "openai",
-      "apiKeyEnv": "OPENAI_API_KEY",
-      "stripPrefix": true
+      "apiKeyEnv": "OPENAI_API_KEY"
     }
+  },
+  "rules": [
+    { "match": "anthropic/*", "endpoint": "anthropic", "stripPrefix": true },
+    { "match": "openai/*", "endpoint": "openai", "stripPrefix": true }
   ]
 }

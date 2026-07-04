@@ -1,7 +1,7 @@
 import http from "node:http";
 import crypto from "node:crypto";
 import { loadConfig } from "./lib/config.js";
-import { findRule, upstreamModel } from "./lib/match.js";
+import { findRule, upstreamModel, resolveEndpoint } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 
 function readBody(req) {
@@ -13,8 +13,13 @@ function readBody(req) {
   });
 }
 
-function apiKeyFor(rule) {
-  return rule.apiKey || (rule.apiKeyEnv ? process.env[rule.apiKeyEnv] : undefined);
+// A rule can override the endpoint's credentials (e.g. a different account per prefix).
+function apiKeyFor(rule, endpoint) {
+  if (rule.apiKey) return rule.apiKey;
+  if (rule.apiKeyEnv) return process.env[rule.apiKeyEnv];
+  if (endpoint.apiKey) return endpoint.apiKey;
+  if (endpoint.apiKeyEnv) return process.env[endpoint.apiKeyEnv];
+  return undefined;
 }
 
 async function handleMessages(req, res, config) {
@@ -26,14 +31,20 @@ async function handleMessages(req, res, config) {
     res.end(JSON.stringify({ error: { message: `No routing rule matches model "${body.model}"` } }));
     return;
   }
+  const endpoint = resolveEndpoint(config, rule);
+  if (!endpoint) {
+    res.writeHead(500, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: `Rule "${rule.match}" references unknown endpoint "${rule.endpoint}"` } }));
+    return;
+  }
   const upModel = upstreamModel(rule, body.model);
-  const apiKey = apiKeyFor(rule);
+  const apiKey = apiKeyFor(rule, endpoint);
 
-  if (rule.format === "anthropic") {
+  if (endpoint.format === "anthropic") {
     const upstreamBody = { ...body, model: upModel };
     const headers = { "content-type": "application/json", "anthropic-version": "2023-06-01" };
     if (apiKey) headers["x-api-key"] = apiKey;
-    const upstream = await fetch(`${rule.target}/v1/messages`, {
+    const upstream = await fetch(`${endpoint.target}/v1/messages`, {
       method: "POST",
       headers,
       body: JSON.stringify(upstreamBody),
@@ -46,11 +57,11 @@ async function handleMessages(req, res, config) {
     return;
   }
 
-  if (rule.format === "openai") {
+  if (endpoint.format === "openai") {
     const oaBody = toOpenAIRequest(body, upModel);
     const headers = { "content-type": "application/json" };
     if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
-    const upstream = await fetch(`${rule.target}/v1/chat/completions`, {
+    const upstream = await fetch(`${endpoint.target}/v1/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify(oaBody),
@@ -87,7 +98,7 @@ async function handleMessages(req, res, config) {
   }
 
   res.writeHead(500, { "content-type": "application/json" });
-  res.end(JSON.stringify({ error: { message: `Unknown format "${rule.format}" for rule "${rule.match}"` } }));
+  res.end(JSON.stringify({ error: { message: `Unknown format "${endpoint.format}" for endpoint "${rule.endpoint}"` } }));
 }
 
 export function startServer(port) {
