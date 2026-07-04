@@ -9,10 +9,10 @@
       "stripPrefix": true
     },
     {
-      "match": "ollama/*",
-      "target": "http://localhost:11434",
+      "match": "openai/*",
+      "target": "https://api.openai.com",
       "format": "openai",
-      "apiKeyEnv": null,
+      "apiKeyEnv": "OPENAI_API_KEY",
       "stripPrefix": true
     }
   ]

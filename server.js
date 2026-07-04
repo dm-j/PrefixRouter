@@ -14,7 +14,7 @@ function readBody(req) {
 }
 
 function apiKeyFor(rule) {
-  return rule.apiKeyEnv ? process.env[rule.apiKeyEnv] : undefined;
+  return rule.apiKey || (rule.apiKeyEnv ? process.env[rule.apiKeyEnv] : undefined);
 }
 
 async function handleMessages(req, res, config) {
