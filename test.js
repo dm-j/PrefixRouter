@@ -31,6 +31,12 @@ assert.strictEqual(resolveEndpoint(config, findRule(shadowed, "ollama/special"))
 
 assert.strictEqual(upstreamModel(config.rules[1], "ollama/kimi-k2.6:cloud"), "kimi-k2.6:cloud");
 
+// upstreamModel: the four prefix-handling modes
+assert.strictEqual(upstreamModel({ match: "foo/*" }, "foo/bar"), "foo/bar"); // none
+assert.strictEqual(upstreamModel({ match: "foo/*", stripPrefix: true }, "foo/bar"), "bar");
+assert.strictEqual(upstreamModel({ match: "foo/*", replacePrefix: "baz/" }, "foo/bar"), "baz/bar");
+assert.strictEqual(upstreamModel({ match: "foo/*", rewriteModel: "fixed" }, "foo/bar"), "fixed");
+
 // request translation: text + tool_result round trip
 const oaReq = toOpenAIRequest(
   {

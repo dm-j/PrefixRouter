@@ -38,8 +38,8 @@ switch (cmd) {
     config.rules.forEach((r, i) => {
       console.log(
         `  ${i + 1}. ${r.match.padEnd(20)} -> ${r.endpoint}${r.stripPrefix ? "  stripPrefix" : ""}${
-          r.rewriteModel ? `  rewriteModel=${r.rewriteModel}` : ""
-        }`
+          r.replacePrefix !== undefined ? `  replacePrefix=${r.replacePrefix}` : ""
+        }${r.rewriteModel ? `  rewriteModel=${r.rewriteModel}` : ""}`
       );
     });
     break;
@@ -79,7 +79,7 @@ switch (cmd) {
 
   case "add": {
     if (!flags.match || !flags.endpoint) {
-      console.error("Usage: prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix] [--rewrite-model NAME]");
+      console.error("Usage: prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]");
       process.exit(1);
     }
     const config = loadConfig();
@@ -91,6 +91,7 @@ switch (cmd) {
       match: flags.match,
       endpoint: flags.endpoint,
       stripPrefix: !!flags["strip-prefix"],
+      ...(flags["replace-prefix"] !== undefined ? { replacePrefix: flags["replace-prefix"] } : {}),
       ...(flags["rewrite-model"] ? { rewriteModel: flags["rewrite-model"] } : {}),
     };
     const existingIndex = config.rules.findIndex((r) => r.match === rule.match);
@@ -125,11 +126,16 @@ Usage:
   prefixrouter list
   prefixrouter endpoint add --name <name> --target <url> --format <anthropic|openai> [--api-key-env NAME] [--api-key KEY]
   prefixrouter endpoint remove --name <name>
-  prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix] [--rewrite-model NAME]
+  prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]
   prefixrouter remove --match <pattern>
 
 Patterns: exact model name ("ollama/kimi-k2.6:cloud") or prefix wildcard ("anthropic/*").
 Rules are matched in config order (top to bottom); the first match wins, so put
 more specific rules above broader ones. Reorder rules by editing config.json directly.
+
+Model name sent upstream (pick at most one, else the model is passed through unchanged):
+  --strip-prefix          "foo/bar" -> "bar"
+  --replace-prefix STR    "foo/bar" -> "STRbar"
+  --rewrite-model NAME    always send exactly "NAME"
 Set ANTHROPIC_BASE_URL=http://localhost:8787 in NanoClaw to route through this server.`);
 }
