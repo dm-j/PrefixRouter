@@ -93,6 +93,17 @@ const e3 = t.next({ choices: [{ delta: {}, finish_reason: "stop" }] }).join("");
 const e4 = t.finish().join("");
 assert.ok(e4.includes("message_stop"));
 
+// streaming translation: tool call arguments split across multiple chunks
+// (same index, no name/id after the first chunk -- how OpenAI-compatible
+// servers fragment long argument strings) must concatenate, not clobber.
+const t2 = createStreamTranslator("ollama/x", "msg_2");
+t2.next({ choices: [{ delta: { tool_calls: [{ index: 0, id: "t1", function: { name: "get_weather", arguments: "" } }] } }] });
+const frag1 = t2.next({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"city":' } }] } }] }).join("");
+const frag2 = t2.next({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"Paris"}' } }] } }] }).join("");
+assert.strictEqual((frag1.match(/content_block_start/g) || []).length, 0); // block already opened on first chunk
+assert.ok(frag1.includes('"partial_json":"{\\"city\\":"'));
+assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
+
 // config.js: round trip load/save via PREFIXROUTER_CONFIG override
 {
   const tmp = path.join(os.tmpdir(), `prefixrouter-test-${process.pid}.json`);
