@@ -4,6 +4,8 @@ A small local HTTP router that speaks the Anthropic Messages API (`/v1/messages`
 
 Point any Anthropic-API client (e.g. `ANTHROPIC_BASE_URL=http://localhost:8787`) at it, and route `anthropic/claude-...` to the real Anthropic API, `openai/gpt-...` to OpenAI, `ollama/llama3` to a local Ollama instance, all from one endpoint — without the client knowing or caring which upstream shape each one actually speaks.
 
+**For an agent that just needs to learn how to use a running instance**: `GET /readme` (or `GET /`) on the router returns this file plus the live endpoint/rule configuration of that instance — no other instructions needed beyond the base URL.
+
 ## Why
 
 Tools built against the Anthropic API (agents, CLIs, IDE integrations) usually can't talk to OpenAI-shaped or Ollama-shaped backends directly. PrefixRouter sits in front of them, dispatches by model-name prefix, and only pays the cost of request/response translation when the target actually needs it.

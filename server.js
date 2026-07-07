@@ -1,5 +1,8 @@
 import http from "node:http";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadConfig } from "./lib/config.js";
 import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
@@ -30,6 +33,24 @@ function route(body, config) {
   const endpoint = resolveEndpoint(config, rule);
   if (!endpoint) return { error: `Rule "${rule.match}" references unknown endpoint "${rule.endpoint}"` };
   return { rule, endpoint };
+}
+
+const README_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "README.md");
+
+// Self-documenting endpoint: an agent can `curl` this to learn how to use the
+// router without being told anything beyond the base URL, including which
+// endpoints/rules are actually configured right now (not just the static docs).
+function handleReadme(res, config) {
+  const readme = fs.readFileSync(README_PATH, "utf8");
+  const endpoints = Object.entries(config.endpoints || {})
+    .map(([name, e]) => `  ${name.padEnd(12)} -> ${e.target}  [${e.shapes.join(",")}]`)
+    .join("\n");
+  const rules = config.rules
+    .map((r, i) => `  ${i + 1}. ${r.match.padEnd(20)} -> ${r.endpoint}${r.stripPrefix ? "  stripPrefix" : ""}`)
+    .join("\n");
+  const live = `\n\n---\n\n## Live configuration (this instance)\n\nEndpoints:\n${endpoints}\n\nRules:\n${rules}\n`;
+  res.writeHead(200, { "content-type": "text/markdown" });
+  res.end(readme + live);
 }
 
 function sendError(res, status, message) {
@@ -124,6 +145,9 @@ async function handleGeneric(req, res, config) {
 
 export function startServer(port) {
   const server = http.createServer(async (req, res) => {
+    if (req.method === "GET" && (req.url === "/readme" || req.url === "/")) {
+      return handleReadme(res, loadConfig());
+    }
     if (req.method === "POST") {
       const config = loadConfig();
       const handler = req.url === "/v1/messages" ? handleMessages : handleGeneric;
