@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Launches Claude Code with ANTHROPIC_BASE_URL pointed at PrefixRouter,
+# starting the router first if it isn't already running.
+DIR="$(dirname "$(readlink -f "$0" 2>/dev/null || greadlink -f "$0")")"
+exec "$DIR/with-router" claude "$@"

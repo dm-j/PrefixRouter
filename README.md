@@ -85,10 +85,21 @@ npm test
 
 Plain `node:assert` script (`test.js`) — no test framework. Covers rule matching/priority, model-name rewriting, request/response translation, streaming (including fragmented tool-call arguments), and config load/save, using fake in-process upstreams where network calls would otherwise be needed.
 
+## Launching an agentic CLI through the router
+
+```bash
+./with-router <command> [args...]   # generic: starts the router if needed, sets ANTHROPIC_BASE_URL, execs command
+./claude-router [args...]           # convenience wrapper: with-router claude "$@"
+```
+
+Note: the client sends whatever model name it's configured to use, so this only routes traffic that matches a rule. Claude Code, for instance, sends its own model names (e.g. `claude-sonnet-5`) with no prefix — add a matching rule (or configure the tool's model setting to use a prefix you've mapped) before pointing it at the router.
+
 ## Project layout
 
 ```
 cli.js            CLI entry point (serve/list/add/remove/endpoint)
+with-router        Generic launcher: ensure router is running, set ANTHROPIC_BASE_URL, exec a command
+claude-router      Convenience wrapper: with-router claude "$@"
 server.js         HTTP server: routes, translates, forwards
 lib/match.js      Rule matching, endpoint/shape resolution, model rewriting
 lib/translate.js  Anthropic <-> OpenAI request/response/stream translation

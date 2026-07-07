@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Ensures PrefixRouter is running, points ANTHROPIC_BASE_URL at it, then execs
+# the given command. Usage: ./with-router <command> [args...]
+set -e
+
+if [ "$#" -eq 0 ]; then
+  echo "Usage: with-router <command> [args...]" >&2
+  exit 1
+fi
+
+DIR="$(dirname "$(readlink -f "$0" 2>/dev/null || greadlink -f "$0")")"
+PORT="${ROUTER_PORT:-8787}"
+
+if ! curl -s -o /dev/null "http://localhost:$PORT"; then
+  echo "PrefixRouter not running on port $PORT, starting it..." >&2
+  "$DIR/prefixrouter" serve --port "$PORT" > /tmp/prefixrouter.log 2>&1 &
+  for _ in $(seq 1 20); do
+    curl -s -o /dev/null "http://localhost:$PORT" && break
+    sleep 0.25
+  done
+fi
+
+export ANTHROPIC_BASE_URL="http://localhost:$PORT"
+exec "$@"
