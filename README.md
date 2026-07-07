@@ -73,6 +73,15 @@ prefixrouter remove --match <pattern>
 
 New rules are appended (lowest priority); reorder by editing `config.json`'s `rules` array directly.
 
+## Running it as an always-on service (macOS)
+
+```bash
+./install-service.sh     # installs + starts a launchd LaunchAgent, runs at login, restarts if killed/crashed
+./uninstall-service.sh    # stops and removes it
+```
+
+Logs go to `prefixrouter.log` in the project directory. launchd does not inherit your shell environment, so `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` etc. won't reach the service unless you either bake them into the LaunchAgent plist yourself or (recommended) put the actual keys directly in `config.json`'s `apiKey` field instead of `apiKeyEnv`.
+
 ## Egress proxy support
 
 Outbound `fetch()` calls honor `HTTPS_PROXY`/`NO_PROXY` via Node's native `--use-env-proxy` flag — no proxy-agent dependency. The bundled `./prefixrouter` script and `npm run serve` both set `HTTPS_PROXY` to a local auth-injecting proxy (e.g. OneCLI) by default; override the env var to point elsewhere, or unset it to fetch directly.
