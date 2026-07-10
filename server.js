@@ -6,6 +6,26 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "./lib/config.js";
 import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
+import { getProviderTransform } from "./lib/providers/index.js";
+import { logRequest, hostOnly } from "./lib/log.js";
+
+const DEFAULT_TIMEOUT_MS = 120_000;
+
+// Wraps fetch with an abortable timeout -- without this an upstream that
+// accepts the connection but never responds (the Ollama hang case) blocks
+// forever with nothing to catch it.
+async function fetchWithTimeout(url, opts, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...opts, signal: controller.signal });
+  } catch (err) {
+    if (err.name === "AbortError") throw new Error(`upstream timeout after ${timeoutMs}ms`);
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -53,15 +73,15 @@ function handleReadme(res, config) {
   res.end(readme + live);
 }
 
-function sendError(res, status, message) {
+function sendError(res, status, message, correlationId) {
   res.writeHead(status, { "content-type": "application/json" });
-  res.end(JSON.stringify({ error: { message } }));
+  res.end(JSON.stringify({ error: { message, correlationId } }));
 }
 
 // Forwards a request body as-is to the same path on the resolved endpoint, no
 // shape translation -- for anything where the wire format already matches
 // (embeddings, Anthropic-shape /v1/messages, or any other API path).
-async function forward(req, res, path, body, rule, endpoint) {
+async function forward(req, res, path, body, rule, endpoint, correlationId, senderCorrelationId) {
   const upModel = upstreamModel(rule, body.model);
   const apiKey = apiKeyFor(rule, endpoint);
   const headers = { "content-type": "application/json" };
@@ -71,11 +91,33 @@ async function forward(req, res, path, body, rule, endpoint) {
   } else if (apiKey) {
     headers["authorization"] = `Bearer ${apiKey}`;
   }
-  const upstream = await fetch(`${endpoint.target}${path}`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ ...body, model: upModel }),
-  });
+  const providerTransform = getProviderTransform(endpoint.requestTransform);
+  const outBody = providerTransform?.requestTransform
+    ? providerTransform.requestTransform({ ...body, model: upModel })
+    : { ...body, model: upModel };
+  const outBodyStr = JSON.stringify(outBody);
+  const logBase = {
+    correlationId,
+    "sender-correlation-id": senderCorrelationId,
+    model: body.model,
+    upstreamModel: upModel,
+    endpoint: rule.endpoint,
+    target: hostOnly(endpoint.target),
+    requestBytes: Buffer.byteLength(outBodyStr),
+  };
+  const start = Date.now();
+  let upstream;
+  try {
+    upstream = await fetchWithTimeout(
+      `${endpoint.target}${path}`,
+      { method: "POST", headers, body: outBodyStr },
+      endpoint.timeoutMs || DEFAULT_TIMEOUT_MS
+    );
+  } catch (err) {
+    logRequest({ ...logBase, status: "error", error: err.message, durationMs: Date.now() - start });
+    throw err;
+  }
+  logRequest({ ...logBase, status: upstream.status, durationMs: Date.now() - start });
   res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json" });
   if (upstream.body) {
     for await (const chunk of upstream.body) res.write(chunk);
@@ -83,15 +125,18 @@ async function forward(req, res, path, body, rule, endpoint) {
   res.end();
 }
 
-async function handleMessages(req, res, config) {
+async function handleMessages(req, res, config, correlationId, senderCorrelationId) {
   const body = JSON.parse(await readBody(req));
   const { rule, endpoint, error } = route(body, config);
-  if (error) return sendError(res, rule ? 500 : 400, error);
+  if (error) {
+    logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error });
+    return sendError(res, rule ? 500 : 400, error, correlationId);
+  }
 
   const shape = resolveShape(endpoint);
-  if (!shape) return sendError(res, 500, `Endpoint "${rule.endpoint}" has no supported shape (accepts: ${endpoint.shapes.join(", ")})`);
+  if (!shape) return sendError(res, 500, `Endpoint "${rule.endpoint}" has no supported shape (accepts: ${endpoint.shapes.join(", ")})`, correlationId);
 
-  if (shape === "anthropic") return forward(req, res, "/v1/messages", body, rule, endpoint);
+  if (shape === "anthropic") return forward(req, res, "/v1/messages", body, rule, endpoint, correlationId, senderCorrelationId);
 
   // shape === "openai": Anthropic <-> OpenAI translation needed both ways
   const upModel = upstreamModel(rule, body.model);
@@ -99,14 +144,35 @@ async function handleMessages(req, res, config) {
   const oaBody = toOpenAIRequest(body, upModel);
   const headers = { "content-type": "application/json" };
   if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
-  const upstream = await fetch(`${endpoint.target}/v1/chat/completions`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(oaBody),
-  });
+  const oaBodyStr = JSON.stringify(oaBody);
+  const logBase = {
+    correlationId,
+    "sender-correlation-id": senderCorrelationId,
+    model: body.model,
+    upstreamModel: upModel,
+    endpoint: rule.endpoint,
+    target: hostOnly(endpoint.target),
+    requestBytes: Buffer.byteLength(oaBodyStr),
+  };
+  const start = Date.now();
+  let upstream;
+  try {
+    upstream = await fetchWithTimeout(
+      `${endpoint.target}/v1/chat/completions`,
+      { method: "POST", headers, body: oaBodyStr },
+      endpoint.timeoutMs || DEFAULT_TIMEOUT_MS
+    );
+  } catch (err) {
+    logRequest({ ...logBase, status: "error", error: err.message, durationMs: Date.now() - start });
+    throw err;
+  }
+  logRequest({ ...logBase, status: upstream.status, durationMs: Date.now() - start });
+
+  const providerTransform = getProviderTransform(endpoint.responseTransform);
 
   if (!oaBody.stream) {
-    const oaJson = await upstream.json();
+    let oaJson = await upstream.json();
+    if (providerTransform) oaJson = providerTransform.responseTransform(oaJson);
     const anthropicJson = toAnthropicResponse(oaJson, body.model);
     res.writeHead(upstream.status, { "content-type": "application/json" });
     res.end(JSON.stringify(anthropicJson));
@@ -115,6 +181,7 @@ async function handleMessages(req, res, config) {
 
   res.writeHead(upstream.status, { "content-type": "text/event-stream" });
   const translator = createStreamTranslator(body.model, `msg_${crypto.randomUUID()}`);
+  const streamTransform = providerTransform?.createStreamTransform?.();
   let buf = "";
   for await (const chunk of upstream.body) {
     buf += Buffer.from(chunk).toString("utf8");
@@ -126,7 +193,9 @@ async function handleMessages(req, res, config) {
       if (!line) continue;
       const data = line.slice(6);
       if (data === "[DONE]") continue;
-      const events = translator.next(JSON.parse(data));
+      let oaChunk = JSON.parse(data);
+      if (streamTransform) oaChunk = streamTransform.transform(oaChunk);
+      const events = translator.next(oaChunk);
       for (const e of events) res.write(e);
     }
   }
@@ -136,11 +205,14 @@ async function handleMessages(req, res, config) {
 
 // Anything besides /v1/messages (embeddings, rerank, or any future API path a
 // provider adds) has no translation defined -- route it and forward as-is.
-async function handleGeneric(req, res, config) {
+async function handleGeneric(req, res, config, correlationId, senderCorrelationId) {
   const body = JSON.parse(await readBody(req));
   const { rule, endpoint, error } = route(body, config);
-  if (error) return sendError(res, rule ? 500 : 400, error);
-  return forward(req, res, req.url, body, rule, endpoint);
+  if (error) {
+    logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error });
+    return sendError(res, rule ? 500 : 400, error, correlationId);
+  }
+  return forward(req, res, req.url, body, rule, endpoint, correlationId, senderCorrelationId);
 }
 
 export function startServer(port) {
@@ -150,12 +222,16 @@ export function startServer(port) {
     }
     if (req.method === "POST") {
       const config = loadConfig();
+      const correlationId = crypto.randomUUID();
+      const senderCorrelationId = req.headers["x-correlation-id"] || undefined;
+      res.setHeader("x-request-id", correlationId); // let the caller correlate too, not just the log
       const handler = req.url === "/v1/messages" ? handleMessages : handleGeneric;
       try {
-        await handler(req, res, config);
+        await handler(req, res, config, correlationId, senderCorrelationId);
       } catch (err) {
-        if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: { message: err.message } }));
+        const status = err.message?.includes("upstream timeout") ? 504 : 502;
+        if (!res.headersSent) res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: err.message, correlationId } }));
       }
       return;
     }

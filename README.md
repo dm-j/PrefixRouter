@@ -84,6 +84,48 @@ New rules are appended (lowest priority); reorder by editing `config.json`'s `ru
 
 Logs go to `prefixrouter.log` in the project directory. launchd does not inherit your shell environment, so `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` etc. won't reach the service unless you either bake them into the LaunchAgent plist yourself or (recommended) put the actual keys directly in `config.json`'s `apiKey` field instead of `apiKeyEnv`.
 
+## Logging
+
+Every request writes one JSON line to `logs/YYYY-MM-DD.jsonl` (gitignored). One file per calendar day, 2 days retained — older files are deleted automatically on the next request after rollover. All timestamps are **UTC**, and the field name says so explicitly (`timestamp-utc`) so it's never ambiguous or mistakable for local time. No message content is ever logged, only routing metadata:
+
+```json
+{"timestamp-utc":"2026-07-10T14:42:04.761Z","logtype":"request","level":2,"model":"ollama/kimi-k2.6:cloud","upstreamModel":"kimi-k2.6:cloud","endpoint":"ollama","target":"localhost:11434","requestBytes":512,"status":200,"durationMs":1234}
+```
+
+| Field | Meaning |
+|---|---|
+| `timestamp-utc` | UTC timestamp when the outcome was logged (after the upstream responded, errored, or timed out) |
+| `logtype` | Event kind. Always `"request"` today, but the file is meant to hold heterogeneous event types over time — filter to one with `select(.logtype=="request")`, or leave unfiltered to examine across types |
+| `level` | Numeric severity, higher = worse: `0` trace, `1` debug, `2` info, `3` warning, `4` error, `5` fatal. Derived automatically from `status` (2xx/3xx → info, `routing_error`/4xx → warning, `error`/5xx → error) — filter with `select(.level >= 3)` for "warning and worse" |
+| `correlationId` | UUID generated per request by the router itself. Also echoed back to the caller as the `x-request-id` response header (and in the JSON `error` body on failures), so a client-side error can be matched to its exact log line |
+| `sender-correlation-id` | Present only if the caller sent an `x-correlation-id` request header — their own ID for the request, recorded alongside ours rather than replacing it |
+| `model` | Model name as the client sent it, prefix included (e.g. `ollama/llama3`) |
+| `upstreamModel` | Model name actually sent upstream, after rule rewriting (`stripPrefix`/`replacePrefix`/`rewriteModel`) |
+| `endpoint` | Rule's `endpoint` name from config (`anthropic`, `openai`, `ollama`, ...) |
+| `target` | Upstream host only (`host:port` or `host`) — never a full URL, so no path/query leaks in |
+| `requestBytes` | Byte length of the JSON body actually sent upstream |
+| `status` | HTTP status from upstream, or `"error"` (fetch/timeout failure — see `error` field) or `"routing_error"` (no rule/endpoint matched — see `error` field) |
+| `durationMs` | Time from just before the fetch to headers-received (or to the error/timeout) |
+| `error` | Present only when `status` is `"error"` or `"routing_error"` — the failure message. A timeout looks like `upstream timeout after 90000ms` |
+
+Each endpoint can set `timeoutMs` in `config.json` (default 120000) — a request that hangs past this aborts and logs as a timeout instead of blocking forever. `ollama` ships at 90000 since a hung local model is the main thing this is for.
+
+Useful queries:
+
+```bash
+# Everything that hit a specific endpoint today
+jq -r 'select(.endpoint=="ollama")' logs/$(date +%F).jsonl
+
+# Warning-and-worse only (level >= 3), across retained days
+jq -r 'select(.level >= 3)' logs/*.jsonl
+
+# Slowest requests today
+jq -s -r 'sort_by(-.durationMs) | .[:10][] | "\(.durationMs)ms \(.endpoint) \(.model)"' logs/$(date +%F).jsonl
+
+# Requests per endpoint (rough volume/error-rate check)
+jq -r '.endpoint' logs/*.jsonl | sort | uniq -c | sort -rn
+```
+
 ## Egress proxy support
 
 Outbound `fetch()` calls honor `HTTPS_PROXY`/`NO_PROXY` via Node's native `--use-env-proxy` flag — no proxy-agent dependency. The bundled `./prefixrouter` script and `npm run serve` both set `HTTPS_PROXY` to a local auth-injecting proxy (e.g. OneCLI) by default; override the env var to point elsewhere, or unset it to fetch directly.
@@ -115,6 +157,8 @@ server.js         HTTP server: routes, translates, forwards
 lib/match.js      Rule matching, endpoint/shape resolution, model rewriting
 lib/translate.js  Anthropic <-> OpenAI request/response/stream translation
 lib/config.js     Load/save config.json, auto-provision from config.default.json
+lib/log.js        JSONL request logging, day-rotated, 2-day retention (see Logging above)
 config.default.json  Tracked template (ships with anthropic/openai/ollama)
 config.json       Your local config (gitignored, may hold credentials)
+logs/             Daily JSONL logs (gitignored)
 ```

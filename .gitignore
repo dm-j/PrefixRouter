@@ -4,3 +4,4 @@ node_modules/
 .memsearch/
 /config.json
 /prefixrouter.log
+/logs/
