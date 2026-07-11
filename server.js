@@ -8,6 +8,7 @@ import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/ma
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 import { getProviderTransform } from "./lib/providers/index.js";
 import { logRequest, hostOnly, LEVEL } from "./lib/log.js";
+import { extractUsage } from "./lib/usage.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -123,11 +124,36 @@ async function forward(req, res, path, body, rule, endpoint, correlationId, send
     throw err;
   }
   logRequest({ ...logBase, status: upstream.status, durationMs: Date.now() - start });
-  res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json" });
+  const contentType = upstream.headers.get("content-type") || "application/json";
+  res.writeHead(upstream.status, { "content-type": contentType });
   if (upstream.body) {
-    for await (const chunk of upstream.body) res.write(chunk);
+    if (contentType.includes("application/json")) {
+      // Buffer (rather than stream chunk-by-chunk) so we can parse the body
+      // for usage/cost after forwarding it -- SSE responses skip this path
+      // entirely and keep the low-latency streaming write below.
+      const chunks = [];
+      for await (const chunk of upstream.body) chunks.push(chunk);
+      const buf = Buffer.concat(chunks);
+      res.write(buf);
+      try {
+        logUsage(buf.toString("utf8"), logBase, upModel);
+      } catch {
+        // not JSON, or no usage field -- nothing to record
+      }
+    } else {
+      for await (const chunk of upstream.body) res.write(chunk);
+    }
   }
   res.end();
+}
+
+// Parses a response body for usage/cost and writes a companion log line if
+// found. Never throws -- a malformed or usage-less body just means no line.
+function logUsage(rawBody, logBase, upModel) {
+  const json = JSON.parse(rawBody);
+  const usage = extractUsage(upModel, json);
+  if (!usage) return;
+  logRequest({ ...logBase, logtype: "usage", level: LEVEL.INFO, ...usage });
 }
 
 async function handleMessages(req, res, config, correlationId, senderCorrelationId) {
@@ -184,8 +210,16 @@ async function handleMessages(req, res, config, correlationId, senderCorrelation
     const anthropicJson = toAnthropicResponse(oaJson, body.model);
     res.writeHead(upstream.status, { "content-type": "application/json" });
     res.end(JSON.stringify(anthropicJson));
+    const usage = extractUsage(upModel, anthropicJson);
+    if (usage) logRequest({ ...logBase, logtype: "usage", level: LEVEL.INFO, ...usage });
     return;
   }
+
+  // Streaming branch below doesn't capture usage: createStreamTranslator
+  // (translate.js) hardcodes usage to 0 in its emitted events since the
+  // upstream isn't asked for `stream_options.include_usage`. Add that request
+  // flag and thread the final usage chunk through if streamed cost/token
+  // logging is ever needed.
 
   res.writeHead(upstream.status, { "content-type": "text/event-stream" });
   const translator = createStreamTranslator(body.model, `msg_${crypto.randomUUID()}`);
