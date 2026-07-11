@@ -7,7 +7,7 @@ import { loadConfig } from "./lib/config.js";
 import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 import { getProviderTransform } from "./lib/providers/index.js";
-import { logRequest, hostOnly } from "./lib/log.js";
+import { logRequest, hostOnly, LEVEL } from "./lib/log.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -106,6 +106,11 @@ async function forward(req, res, path, body, rule, endpoint, correlationId, send
     requestBytes: Buffer.byteLength(outBodyStr),
   };
   const start = Date.now();
+  // logtype:"request-start" fires before the fetch, not after -- a request
+  // stuck mid-flight (e.g. a stale keep-alive socket that never completes or
+  // times out) would otherwise produce zero log lines while hung,
+  // indistinguishable from "never attempted." Pair start/end by correlationId.
+  logRequest({ ...logBase, logtype: "request-start", level: LEVEL.TRACE });
   let upstream;
   try {
     upstream = await fetchWithTimeout(
@@ -155,6 +160,9 @@ async function handleMessages(req, res, config, correlationId, senderCorrelation
     requestBytes: Buffer.byteLength(oaBodyStr),
   };
   const start = Date.now();
+  // See the matching comment in forward() -- start line closes the "stuck
+  // mid-flight produces zero log lines" blind spot.
+  logRequest({ ...logBase, logtype: "request-start", level: LEVEL.TRACE });
   let upstream;
   try {
     upstream = await fetchWithTimeout(
