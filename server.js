@@ -9,6 +9,7 @@ import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./
 import { getProviderTransform } from "./lib/providers/index.js";
 import { logRequest, hostOnly, LEVEL } from "./lib/log.js";
 import { extractUsage } from "./lib/usage.js";
+import { extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -84,13 +85,28 @@ function sendError(res, status, message, correlationId) {
 // (embeddings, Anthropic-shape /v1/messages, or any other API path).
 async function forward(req, res, path, body, rule, endpoint, correlationId, senderCorrelationId) {
   const upModel = upstreamModel(rule, body.model);
-  const apiKey = apiKeyFor(rule, endpoint);
   const headers = { "content-type": "application/json" };
+  if (process.env.PREFIXROUTER_DEBUG_AUTH) {
+    console.error("DEBUG incoming auth headers:", {
+      authorization: req.headers["authorization"],
+      "x-api-key": req.headers["x-api-key"],
+    });
+  }
   if (endpoint.shapes.includes("anthropic")) {
-    headers["anthropic-version"] = "2023-06-01";
-    if (apiKey) headers["x-api-key"] = apiKey;
-  } else if (apiKey) {
-    headers["authorization"] = `Bearer ${apiKey}`;
+    headers["anthropic-version"] = req.headers["anthropic-version"] || "2023-06-01";
+    if (req.headers["anthropic-beta"]) headers["anthropic-beta"] = req.headers["anthropic-beta"];
+    // ponytail: pass the caller's own auth straight through so a Pro-subscription
+    // OAuth bearer token stays a Pro request instead of getting rewritten into an
+    // API-key request. Only fall back to the configured key when the caller sent none.
+    if (req.headers["x-api-key"]) headers["x-api-key"] = req.headers["x-api-key"];
+    else if (req.headers["authorization"]) headers["authorization"] = req.headers["authorization"];
+    else {
+      const apiKey = apiKeyFor(rule, endpoint);
+      if (apiKey) headers["x-api-key"] = apiKey;
+    }
+  } else {
+    const apiKey = apiKeyFor(rule, endpoint);
+    if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
   }
   const providerTransform = getProviderTransform(endpoint.requestTransform);
   const outBody = providerTransform?.requestTransform
@@ -123,16 +139,25 @@ async function forward(req, res, path, body, rule, endpoint, correlationId, send
     logRequest({ ...logBase, status: "error", error: err.message, durationMs: Date.now() - start });
     throw err;
   }
-  logRequest({ ...logBase, status: upstream.status, durationMs: Date.now() - start });
+  // ttfbMs, not durationMs -- this fires right as fetch() resolves, which is
+  // headers-received, not "the request finished." Kept separate from the
+  // request-complete log below so a hung-mid-stream request (headers arrive
+  // fine, body never finishes) still shows up as two very different numbers
+  // instead of one misleading "duration."
+  logRequest({ ...logBase, status: upstream.status, ttfbMs: Date.now() - start });
   const contentType = upstream.headers.get("content-type") || "application/json";
   res.writeHead(upstream.status, { "content-type": contentType });
+  let ttftMs = null;
   if (upstream.body) {
     if (contentType.includes("application/json")) {
       // Buffer (rather than stream chunk-by-chunk) so we can parse the body
       // for usage/cost after forwarding it -- SSE responses skip this path
       // entirely and keep the low-latency streaming write below.
       const chunks = [];
-      for await (const chunk of upstream.body) chunks.push(chunk);
+      for await (const chunk of upstream.body) {
+        if (ttftMs === null) ttftMs = Date.now() - start;
+        chunks.push(chunk);
+      }
       const buf = Buffer.concat(chunks);
       res.write(buf);
       try {
@@ -141,10 +166,19 @@ async function forward(req, res, path, body, rule, endpoint, correlationId, send
         // not JSON, or no usage field -- nothing to record
       }
     } else {
-      for await (const chunk of upstream.body) res.write(chunk);
+      for await (const chunk of upstream.body) {
+        if (ttftMs === null) ttftMs = Date.now() - start;
+        res.write(chunk);
+      }
     }
   }
   res.end();
+  // The actual end-to-end number ("how long did the caller wait") plus
+  // time-to-first-byte-of-body -- distinct from ttfbMs above (headers) and
+  // from the model's own self-reported ttft_ms (which measures generation
+  // start, not wire-level first byte -- the two can diverge, e.g. queueing
+  // on a shared cloud backend before generation even begins).
+  logRequest({ ...logBase, logtype: "request-complete", status: upstream.status, ttftMs, durationMs: Date.now() - start });
 }
 
 // Parses a response body for usage/cost and writes a companion log line if
@@ -157,11 +191,47 @@ function logUsage(rawBody, logBase, upModel) {
 }
 
 async function handleMessages(req, res, config, correlationId, senderCorrelationId) {
-  const body = JSON.parse(await readBody(req));
-  const { rule, endpoint, error } = route(body, config);
+  let body = JSON.parse(await readBody(req));
+  let { rule, endpoint, error } = route(body, config);
   if (error) {
     logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error });
     return sendError(res, rule ? 500 : 400, error, correlationId);
+  }
+
+  // Content-capability check: does the matched endpoint's declared
+  // mimeTypes allowlist (if any -- undefined means "supports everything",
+  // today's default) cover what's actually in this request? An endpoint
+  // that hasn't opted into mimeTypes is unaffected by any of this.
+  const presentMimeTypes = extractContentMimeTypes(body);
+  const unsupported = unsupportedMimeTypes(endpoint, presentMimeTypes);
+  if (unsupported.length) {
+    if (rule.fallback) {
+      const fallbackBody = { ...body, model: rule.fallback };
+      const retry = route(fallbackBody, config);
+      // One hop only -- if the fallback itself can't handle the content
+      // either (or doesn't resolve), forward to the originally-matched
+      // endpoint as before rather than chaining or failing outright; the
+      // model may still answer usefully even if it can't see the image.
+      if (!retry.error && unsupportedMimeTypes(retry.endpoint, presentMimeTypes).length === 0) {
+        body = fallbackBody;
+        rule = retry.rule;
+        endpoint = retry.endpoint;
+      }
+    } else {
+      logRequest({
+        correlationId,
+        "sender-correlation-id": senderCorrelationId,
+        model: body.model,
+        status: "routing_error",
+        error: `unsupported content type(s): ${unsupported.join(", ")}`,
+      });
+      return sendError(
+        res,
+        400,
+        `Endpoint "${rule.endpoint}" doesn't support content type(s): ${unsupported.join(", ")}. Configure a "fallback" on rule "${rule.match}" to reroute automatically.`,
+        correlationId
+      );
+    }
   }
 
   const shape = resolveShape(endpoint);

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
+import { isMimeSupported, extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
 
 const config = {
   endpoints: {
@@ -44,6 +45,39 @@ assert.strictEqual(upstreamModel({ match: "foo/*", stripPrefix: true }, "foo/bar
 assert.strictEqual(upstreamModel({ match: "foo/*", replacePrefix: "baz/" }, "foo/bar"), "baz/bar");
 assert.strictEqual(upstreamModel({ match: "foo/*", rewriteModel: "fixed" }, "foo/bar"), "fixed");
 
+// capability.js: mime allowlist matching
+assert.strictEqual(isMimeSupported(undefined, "image/png"), true); // no allowlist -- everything supported
+assert.strictEqual(isMimeSupported(["text/*"], "text/plain"), true);
+assert.strictEqual(isMimeSupported(["text/*"], "image/png"), false);
+assert.strictEqual(isMimeSupported(["image/png"], "image/png"), true);
+assert.strictEqual(isMimeSupported(["image/png"], "image/jpeg"), false);
+
+// capability.js: extracting mime types out of an Anthropic-shaped body
+assert.deepStrictEqual([...extractContentMimeTypes({ messages: [{ role: "user", content: "hi" }] })], []);
+assert.deepStrictEqual(
+  [...extractContentMimeTypes({
+    messages: [{ role: "user", content: [{ type: "image", source: { media_type: "image/png" } }] }],
+  })],
+  ["image/png"]
+);
+// nested one level into tool_result.content -- the shape a Read-on-an-image
+// tool result takes.
+assert.deepStrictEqual(
+  [...extractContentMimeTypes({
+    messages: [
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "image", source: { media_type: "image/jpeg" } }] }],
+      },
+    ],
+  })],
+  ["image/jpeg"]
+);
+
+// capability.js: unsupportedMimeTypes
+assert.deepStrictEqual(unsupportedMimeTypes({ mimeTypes: ["text/*"] }, new Set(["text/plain", "image/png"])), ["image/png"]);
+assert.deepStrictEqual(unsupportedMimeTypes({}, new Set(["image/png"])), []); // no allowlist declared
+
 // request translation: text + tool_result round trip
 const oaReq = toOpenAIRequest(
   {
@@ -65,6 +99,57 @@ assert.strictEqual(oaReq.model, "kimi-k2.6:cloud");
 assert.strictEqual(oaReq.messages[0].role, "system");
 assert.strictEqual(oaReq.messages.find((m) => m.role === "tool").tool_call_id, "t1");
 assert.strictEqual(oaReq.tools[0].function.name, "get_time");
+
+// request translation: an image inline in a plain user message becomes an
+// OpenAI content-parts array (text + image_url), not dropped.
+const imgReq = toOpenAIRequest(
+  {
+    model: "x",
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "what is this?" },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "abc123" } },
+        ],
+      },
+    ],
+  },
+  "x"
+);
+const imgUserMsg = imgReq.messages.find((m) => m.role === "user");
+assert.ok(Array.isArray(imgUserMsg.content));
+assert.strictEqual(imgUserMsg.content.find((p) => p.type === "text").text, "what is this?");
+assert.strictEqual(imgUserMsg.content.find((p) => p.type === "image_url").image_url.url, "data:image/png;base64,abc123");
+
+// request translation: an image inside a tool_result (e.g. a Read-tool
+// result on an image file) can't ride in the OpenAI `tool` role (string
+// content only) -- must arrive as a synthetic user message right after,
+// not be silently dropped as it was before.
+const toolImgReq = toOpenAIRequest(
+  {
+    model: "x",
+    messages: [
+      {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "t1",
+            content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: "xyz789" } }],
+          },
+        ],
+      },
+    ],
+  },
+  "x"
+);
+const toolMsg = toolImgReq.messages.find((m) => m.role === "tool");
+assert.strictEqual(toolMsg.tool_call_id, "t1");
+assert.strictEqual(typeof toolMsg.content, "string"); // tool role must stay string-only
+const followUp = toolImgReq.messages[toolImgReq.messages.indexOf(toolMsg) + 1];
+assert.strictEqual(followUp.role, "user");
+assert.strictEqual(followUp.content[0].image_url.url, "data:image/jpeg;base64,xyz789");
 
 // non-stream response translation
 const anthResp = toAnthropicResponse(
@@ -207,6 +292,96 @@ assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
   routerServer.close();
   anthropicUpstream.close();
   openaiUpstream.close();
+  fs.unlinkSync(tmp);
+}
+
+// capability + fallback routing, end to end: an endpoint that declares
+// mimeTypes rejects unsupported content unless the rule has a fallback, in
+// which case the request reroutes to the fallback's own endpoint entirely.
+{
+  function fakeJsonUpstream(receivedBodies) {
+    return new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        let chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          receivedBodies.push({ url: req.url, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: "x", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], model: "x", stop_reason: "end_turn", usage: {} }));
+        });
+      });
+      server.listen(0, () => resolve(server));
+    });
+  }
+
+  function jsonRequest(port, body) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { port, path: "/v1/messages", method: "POST", headers: { "content-type": "application/json" } },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+        }
+      );
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
+    });
+  }
+
+  const textOnlyReceived = [];
+  const visionReceived = [];
+  const textOnlyUpstream = await fakeJsonUpstream(textOnlyReceived);
+  const visionUpstream = await fakeJsonUpstream(visionReceived);
+
+  const imageBody = {
+    model: "restricted/x",
+    messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "abc" } }] }],
+  };
+  const textBody = { model: "restricted/x", messages: [{ role: "user", content: "hi" }] };
+
+  const tmp = path.join(os.tmpdir(), `prefixrouter-capability-test-${process.pid}.json`);
+  process.env.PREFIXROUTER_CONFIG = tmp;
+  const { saveConfig } = await import("./lib/config.js");
+  saveConfig({
+    port: 0,
+    endpoints: {
+      textonly: { target: `http://localhost:${textOnlyUpstream.address().port}`, shapes: ["openai"], mimeTypes: ["text/*"] },
+      vision: { target: `http://localhost:${visionUpstream.address().port}`, shapes: ["openai"] },
+    },
+    rules: [
+      { match: "restricted/*", endpoint: "textonly", stripPrefix: true, fallback: "fallback/x" },
+      { match: "fallback/*", endpoint: "vision", stripPrefix: true },
+    ],
+  });
+
+  const { startServer } = await import("./server.js");
+  const routerServer = startServer(0);
+  await new Promise((resolve) => routerServer.on("listening", resolve));
+  const routerPort = routerServer.address().port;
+
+  await jsonRequest(routerPort, textBody);
+  assert.strictEqual(textOnlyReceived.length, 1, "text-only content stays on the matched endpoint");
+  assert.strictEqual(visionReceived.length, 0);
+
+  await jsonRequest(routerPort, imageBody);
+  assert.strictEqual(visionReceived.length, 1, "image content reroutes to the rule's fallback endpoint");
+  assert.strictEqual(textOnlyReceived.length, 1, "the originally-matched endpoint never saw the image request");
+  assert.strictEqual(visionReceived[0].body.model, "x", "fallback model string is stripPrefix'd same as any other rule");
+
+  // No fallback configured: unsupported content fails loudly instead of
+  // silently forwarding to an endpoint that can't handle it.
+  const config2 = JSON.parse(fs.readFileSync(tmp, "utf8"));
+  config2.rules[0].fallback = undefined;
+  delete config2.rules[0].fallback;
+  saveConfig(config2);
+  const noFallbackResult = await jsonRequest(routerPort, imageBody);
+  assert.strictEqual(noFallbackResult.status, 400);
+  assert.ok(noFallbackResult.body.error.message.includes("doesn't support content type"));
+
+  routerServer.close();
+  textOnlyUpstream.close();
+  visionUpstream.close();
   fs.unlinkSync(tmp);
 }
 

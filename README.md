@@ -31,7 +31,7 @@ curl -X POST http://localhost:8787/v1/messages \
 
 Config has two parts:
 
-- **`endpoints`** — named upstreams: a `target` URL, which request `shapes` the upstream accepts natively (`"anthropic"`, `"openai"`, or both), and optional credentials (`apiKeyEnv` or `apiKey`).
+- **`endpoints`** — named upstreams: a `target` URL, which request `shapes` the upstream accepts natively (`"anthropic"`, `"openai"`, or both), optional credentials (`apiKeyEnv` or `apiKey`), and an optional `mimeTypes` capability allowlist (see below).
 - **`rules`** — an ordered list mapping a `match` pattern (exact model name, or `prefix/*` wildcard) to an `endpoint` name.
 
 ```json
@@ -61,6 +61,32 @@ Config has two parts:
 | `rewriteModel: "llama3:latest"` | `ollama/llama3` | `llama3:latest` (always) |
 
 **Per-rule credentials**: a rule can override its endpoint's `apiKey`/`apiKeyEnv`, so one endpoint definition can be reused with different accounts for different prefixes.
+
+## Content capability + fallback routing
+
+Not every model behind an endpoint can see every content type a caller might send — a genuinely text-only model asked to look at an image is the case this covers. It's about the specific model configured for a rule, not the endpoint's provider in general: vision support varies model-to-model even behind the same endpoint (e.g. many but not all Ollama models), so only declare `mimeTypes` for a rule/endpoint whose actual model you know lacks it. Two config fields handle this:
+
+- **`mimeTypes`** (per endpoint) — an allowlist of the content types this endpoint's model can actually handle, same `type/*` wildcard convention as everything else here (`"text/*"`, `"image/png"`). **Omit it entirely and the endpoint is assumed to support everything** — this is opt-in, so existing configs are unaffected.
+- **`fallback`** (per rule) — a full model string to reroute to, *only* when the incoming request carries content the matched endpoint's `mimeTypes` doesn't cover. The router re-runs the normal routing pipeline against that model string exactly as if the caller had requested it directly (including its own `stripPrefix`/`replacePrefix`/`rewriteModel`), so it's just another rule, not a special mode.
+
+```json
+{
+  "endpoints": {
+    "local-text-model": { "target": "http://localhost:11434", "shapes": ["openai"], "mimeTypes": ["text/*"] },
+    "anthropic": { "target": "https://api.anthropic.com", "shapes": ["anthropic"] }
+  },
+  "rules": [
+    { "match": "local/*", "endpoint": "local-text-model", "stripPrefix": true, "fallback": "anthropic/claude-haiku-4-5" },
+    { "match": "anthropic/*", "endpoint": "anthropic", "stripPrefix": true }
+  ]
+}
+```
+
+With this config, `local/some-text-only-model` handles a plain-text request normally. A request whose content includes an `image` block (a direct attachment, or an image coming back through a `tool_result` — e.g. a `Read` tool result) instead reroutes to `anthropic/claude-haiku-4-5`, one hop, no chaining: if the fallback's own endpoint *also* can't cover the content (or doesn't resolve), the request forwards to the originally-matched endpoint anyway rather than failing or looping.
+
+For a model that genuinely does support vision but is only reachable through the `"openai"` shape (e.g. Ollama's OpenAI-compatible endpoint), don't declare `mimeTypes` at all — `toOpenAIRequest` (`lib/translate.js`) already carries `image` content blocks through to OpenAI's `image_url` format, including images arriving via a `tool_result` (see below).
+
+**No `fallback` configured and the content is unsupported** → the request fails immediately with a clear `400` naming the missing capability and which rule needs a `fallback`, instead of silently dropping the content and producing a confusing error from the upstream later.
 
 ## CLI
 
