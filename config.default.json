@@ -4,7 +4,8 @@
     "anthropic": {
       "target": "https://api.anthropic.com",
       "shapes": ["anthropic"],
-      "apiKeyEnv": "ANTHROPIC_API_KEY"
+      "apiKeyEnv": "ANTHROPIC_API_KEY",
+      "requestTransform": "anthropicStrict"
     },
     "openai": {
       "target": "https://api.openai.com",
@@ -13,7 +14,8 @@
     },
     "ollama": {
       "target": "http://localhost:11434",
-      "shapes": ["anthropic", "openai"]
+      "shapes": ["openai"],
+      "responseTransform": "ollama"
     }
   },
   "rules": [
