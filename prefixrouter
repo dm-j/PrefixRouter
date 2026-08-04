@@ -1,2 +1,2 @@
 #!/usr/bin/env bash
-HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:10254}" NODE_NO_WARNINGS=1 exec node --use-env-proxy "$(dirname "$(readlink -f "$0" 2>/dev/null || greadlink -f "$0")")/cli.js" "$@"
+HTTPS_PROXY="${HTTPS_PROXY:-http://127.0.0.1:10255}" NODE_NO_WARNINGS=1 exec node --use-env-proxy "$(dirname "$(readlink -f "$0" 2>/dev/null || greadlink -f "$0")")/cli.js" "$@"
