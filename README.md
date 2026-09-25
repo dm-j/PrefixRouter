@@ -186,7 +186,7 @@ Logs go to `prefixrouter.log` in the project directory. launchd does not inherit
 
 ## Logging
 
-Every request writes one JSON line to `logs/YYYY-MM-DD.jsonl` (gitignored). One file per calendar day, 2 days retained — older files are deleted automatically on the next request after rollover. All timestamps are **UTC**, and the field name says so explicitly (`timestamp-utc`) so it's never ambiguous or mistakable for local time. No message content is ever logged, only routing metadata:
+Every request writes one JSON line to `logs/YYYY-MM-DD.jsonl` (gitignored). One file per calendar day, 5 days retained — older files are deleted automatically on the next request after rollover. All timestamps are **UTC**, and the field name says so explicitly (`timestamp-utc`) so it's never ambiguous or mistakable for local time. No message content is ever logged, only routing metadata:
 
 ```json
 {"timestamp-utc":"2026-07-10T14:42:04.761Z","logtype":"request","level":2,"model":"ollama/kimi-k2.6:cloud","upstreamModel":"kimi-k2.6:cloud","endpoint":"ollama","target":"localhost:11434","requestBytes":512,"status":200,"durationMs":1234}
@@ -262,7 +262,7 @@ server.js         HTTP server: routes, translates, forwards
 lib/match.js      Rule matching, endpoint/shape resolution, model rewriting
 lib/translate.js  Anthropic <-> OpenAI request/response/stream translation
 lib/config.js     Load/save config.json, auto-provision from config.default.json
-lib/log.js        JSONL request logging, day-rotated, 2-day retention (see Logging above)
+lib/log.js        JSONL request logging, day-rotated, 5-day retention (see Logging above)
 config.default.json  Tracked template (ships with anthropic/openai/ollama/lmstudio)
 config.json       Your local config (gitignored, may hold credentials)
 logs/             Daily JSONL logs (gitignored)
