@@ -4,12 +4,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./lib/config.js";
-import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/match.js";
+import { resolveRoute, resolveEndpoint, resolveShape, parseChain } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 import { getProviderTransform } from "./lib/providers/index.js";
-import { logRequest, hostOnly, LEVEL } from "./lib/log.js";
+import { logRequest, hostOnly, LEVEL, readTodayEvents } from "./lib/log.js";
 import { extractUsage } from "./lib/usage.js";
 import { extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
+import * as health from "./lib/health.js";
+import * as cacheState from "./lib/cacheState.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -50,11 +52,11 @@ function apiKeyFor(rule, endpoint) {
 // Every request (messages, embeddings, or any other JSON body carrying a
 // "model") is routed the same way: find the rule, resolve its endpoint.
 function route(body, config) {
-  const rule = findRule(config.rules, body.model);
+  const { rule, model: upModel } = resolveRoute(config.rules, body.model);
   if (!rule) return { error: `No routing rule matches model "${body.model}"` };
   const endpoint = resolveEndpoint(config, rule);
   if (!endpoint) return { error: `Rule "${rule.match}" references unknown endpoint "${rule.endpoint}"` };
-  return { rule, endpoint };
+  return { rule, endpoint, upModel };
 }
 
 const README_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "README.md");
@@ -83,8 +85,7 @@ function sendError(res, status, message, correlationId) {
 // Forwards a request body as-is to the same path on the resolved endpoint, no
 // shape translation -- for anything where the wire format already matches
 // (embeddings, Anthropic-shape /v1/messages, or any other API path).
-async function forward(req, res, path, body, rule, endpoint, correlationId, senderCorrelationId) {
-  const upModel = upstreamModel(rule, body.model);
+async function forward(req, res, path, body, rule, endpoint, upModel, correlationId, senderCorrelationId) {
   const headers = { "content-type": "application/json" };
   if (process.env.PREFIXROUTER_DEBUG_AUTH) {
     console.error("DEBUG incoming auth headers:", {
@@ -137,6 +138,7 @@ async function forward(req, res, path, body, rule, endpoint, correlationId, send
     );
   } catch (err) {
     logRequest({ ...logBase, status: "error", error: err.message, durationMs: Date.now() - start });
+    err.retryable = true; // connection-level failure -- safe to retry / chain onward
     throw err;
   }
   // ttfbMs, not durationMs -- this fires right as fetch() resolves, which is
@@ -148,6 +150,7 @@ async function forward(req, res, path, body, rule, endpoint, correlationId, send
   const contentType = upstream.headers.get("content-type") || "application/json";
   res.writeHead(upstream.status, { "content-type": contentType });
   let ttftMs = null;
+  let usage = null;
   if (upstream.body) {
     if (contentType.includes("application/json")) {
       // Buffer (rather than stream chunk-by-chunk) so we can parse the body
@@ -161,14 +164,33 @@ async function forward(req, res, path, body, rule, endpoint, correlationId, send
       const buf = Buffer.concat(chunks);
       res.write(buf);
       try {
-        logUsage(buf.toString("utf8"), logBase, upModel);
+        usage = extractUsage(upModel, JSON.parse(buf.toString("utf8")));
       } catch {
         // not JSON, or no usage field -- nothing to record
       }
     } else {
+      // Anthropic SSE carries usage split across message_start (input
+      // tokens) and message_delta (cumulative output tokens) -- scan every
+      // frame best-effort and keep the latest values seen of each.
+      let buf2 = "";
       for await (const chunk of upstream.body) {
         if (ttftMs === null) ttftMs = Date.now() - start;
         res.write(chunk);
+        buf2 += Buffer.from(chunk).toString("utf8");
+        let idx;
+        while ((idx = buf2.indexOf("\n\n")) !== -1) {
+          const frame = buf2.slice(0, idx);
+          buf2 = buf2.slice(idx + 2);
+          const line = frame.split("\n").find((l) => l.startsWith("data: "));
+          if (!line) continue;
+          try {
+            const evt = JSON.parse(line.slice(6));
+            const frameUsage = evt.usage || evt.message?.usage;
+            if (frameUsage) usage = extractUsage(upModel, { usage: { ...usage?.tokens, ...frameUsage } });
+          } catch {
+            // not JSON -- ignore
+          }
+        }
       }
     }
   }
@@ -178,71 +200,41 @@ async function forward(req, res, path, body, rule, endpoint, correlationId, send
   // from the model's own self-reported ttft_ms (which measures generation
   // start, not wire-level first byte -- the two can diverge, e.g. queueing
   // on a shared cloud backend before generation even begins).
-  logRequest({ ...logBase, logtype: "request-complete", status: upstream.status, ttftMs, durationMs: Date.now() - start });
+  logRequest({
+    ...logBase,
+    logtype: "request-stats",
+    level: LEVEL.INFO,
+    status: upstream.status,
+    startTimeUtc: new Date(start).toISOString(),
+    ttftMs,
+    ttcMs: Date.now() - start,
+    ...(usage || {}),
+  });
 }
 
-// Parses a response body for usage/cost and writes a companion log line if
-// found. Never throws -- a malformed or usage-less body just means no line.
-function logUsage(rawBody, logBase, upModel) {
-  const json = JSON.parse(rawBody);
-  const usage = extractUsage(upModel, json);
-  if (!usage) return;
-  logRequest({ ...logBase, logtype: "usage", level: LEVEL.INFO, ...usage });
-}
-
-async function handleMessages(req, res, config, correlationId, senderCorrelationId) {
-  let body = JSON.parse(await readBody(req));
-  let { rule, endpoint, error } = route(body, config);
-  if (error) {
-    logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error });
-    return sendError(res, rule ? 500 : 400, error, correlationId);
-  }
-
-  // Content-capability check: does the matched endpoint's declared
-  // mimeTypes allowlist (if any -- undefined means "supports everything",
-  // today's default) cover what's actually in this request? An endpoint
-  // that hasn't opted into mimeTypes is unaffected by any of this.
-  const presentMimeTypes = extractContentMimeTypes(body);
-  const unsupported = unsupportedMimeTypes(endpoint, presentMimeTypes);
-  if (unsupported.length) {
-    if (rule.fallback) {
-      const fallbackBody = { ...body, model: rule.fallback };
-      const retry = route(fallbackBody, config);
-      // One hop only -- if the fallback itself can't handle the content
-      // either (or doesn't resolve), forward to the originally-matched
-      // endpoint as before rather than chaining or failing outright; the
-      // model may still answer usefully even if it can't see the image.
-      if (!retry.error && unsupportedMimeTypes(retry.endpoint, presentMimeTypes).length === 0) {
-        body = fallbackBody;
-        rule = retry.rule;
-        endpoint = retry.endpoint;
-      }
-    } else {
-      logRequest({
-        correlationId,
-        "sender-correlation-id": senderCorrelationId,
-        model: body.model,
-        status: "routing_error",
-        error: `unsupported content type(s): ${unsupported.join(", ")}`,
-      });
-      return sendError(
-        res,
-        400,
-        `Endpoint "${rule.endpoint}" doesn't support content type(s): ${unsupported.join(", ")}. Configure a "fallback" on rule "${rule.match}" to reroute automatically.`,
-        correlationId
-      );
-    }
-  }
-
+// Sends one already-fully-resolved (rule, endpoint, body) attempt. Only
+// ever throws before writing anything to `res` -- both `forward()` and the
+// openai-shape path below call fetchWithTimeout before touching `res`, so a
+// thrown error here always means "safe to retry or try the next model."
+async function deliverToEndpoint(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId) {
   const shape = resolveShape(endpoint);
-  if (!shape) return sendError(res, 500, `Endpoint "${rule.endpoint}" has no supported shape (accepts: ${endpoint.shapes.join(", ")})`, correlationId);
+  if (!shape) throw new Error(`Endpoint "${rule.endpoint}" has no supported shape (accepts: ${endpoint.shapes.join(", ")})`);
+  if (shape === "anthropic") return forward(req, res, "/v1/messages", body, rule, endpoint, upModel, correlationId, senderCorrelationId);
+  return deliverOpenAI(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId);
+}
 
-  if (shape === "anthropic") return forward(req, res, "/v1/messages", body, rule, endpoint, correlationId, senderCorrelationId);
-
-  // shape === "openai": Anthropic <-> OpenAI translation needed both ways
-  const upModel = upstreamModel(rule, body.model);
+// shape === "openai": Anthropic <-> OpenAI translation needed both ways
+async function deliverOpenAI(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId) {
   const apiKey = apiKeyFor(rule, endpoint);
   const oaBody = toOpenAIRequest(body, upModel);
+  // A rule can inject extra top-level fields into the outgoing request --
+  // e.g. `lmstudio-qwen/*`'s `enable_thinking: false`, letting one physical
+  // backend (same target as `lmstudio/*`) be addressed as a distinct model
+  // prefix with different generation behavior, no separate endpoint needed.
+  if (rule.extraBody) Object.assign(oaBody, rule.extraBody);
+  // ponytail: single-turn debug dump, overwritten every request -- not a log,
+  // just a way to inspect the last outgoing request body when debugging.
+  fs.writeFileSync("/tmp/prefixrouter-last-request.json", JSON.stringify(oaBody, null, 2));
   const headers = { "content-type": "application/json" };
   if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
   const oaBodyStr = JSON.stringify(oaBody);
@@ -268,6 +260,7 @@ async function handleMessages(req, res, config, correlationId, senderCorrelation
     );
   } catch (err) {
     logRequest({ ...logBase, status: "error", error: err.message, durationMs: Date.now() - start });
+    err.retryable = true; // connection-level failure -- safe to retry / chain onward
     throw err;
   }
   logRequest({ ...logBase, status: upstream.status, durationMs: Date.now() - start });
@@ -281,21 +274,31 @@ async function handleMessages(req, res, config, correlationId, senderCorrelation
     res.writeHead(upstream.status, { "content-type": "application/json" });
     res.end(JSON.stringify(anthropicJson));
     const usage = extractUsage(upModel, anthropicJson);
-    if (usage) logRequest({ ...logBase, logtype: "usage", level: LEVEL.INFO, ...usage });
+    logRequest({
+      ...logBase,
+      logtype: "request-stats",
+      level: LEVEL.INFO,
+      startTimeUtc: new Date(start).toISOString(),
+      ttftMs: null,
+      ttcMs: Date.now() - start,
+      ...(usage || {}),
+    });
     return;
   }
 
-  // Streaming branch below doesn't capture usage: createStreamTranslator
-  // (translate.js) hardcodes usage to 0 in its emitted events since the
-  // upstream isn't asked for `stream_options.include_usage`. Add that request
-  // flag and thread the final usage chunk through if streamed cost/token
-  // logging is ever needed.
+  // Ask for a final usage-bearing chunk -- most OpenAI-compatible servers
+  // (lmstudio, vLLM, Ollama) only include token counts in the stream when
+  // this is set; without it every streamed request would log zero usage.
+  oaBody.stream_options = { include_usage: true };
 
   res.writeHead(upstream.status, { "content-type": "text/event-stream" });
   const translator = createStreamTranslator(body.model, `msg_${crypto.randomUUID()}`);
   const streamTransform = providerTransform?.createStreamTransform?.();
   let buf = "";
+  let ttftMs = null;
+  let finalUsage = null;
   for await (const chunk of upstream.body) {
+    if (ttftMs === null) ttftMs = Date.now() - start;
     buf += Buffer.from(chunk).toString("utf8");
     let idx;
     while ((idx = buf.indexOf("\n\n")) !== -1) {
@@ -306,6 +309,7 @@ async function handleMessages(req, res, config, correlationId, senderCorrelation
       const data = line.slice(6);
       if (data === "[DONE]") continue;
       let oaChunk = JSON.parse(data);
+      if (oaChunk.usage) finalUsage = oaChunk.usage;
       if (streamTransform) oaChunk = streamTransform.transform(oaChunk);
       const events = translator.next(oaChunk);
       for (const e of events) res.write(e);
@@ -313,18 +317,255 @@ async function handleMessages(req, res, config, correlationId, senderCorrelation
   }
   for (const e of translator.finish()) res.write(e);
   res.end();
+  const usage = finalUsage ? extractUsage(upModel, { usage: finalUsage }) : null;
+  logRequest({
+    ...logBase,
+    logtype: "request-stats",
+    level: LEVEL.INFO,
+    startTimeUtc: new Date(start).toISOString(),
+    ttftMs,
+    ttcMs: Date.now() - start,
+    ...translator.stats(),
+    ...(usage || {}),
+  });
 }
 
-// Anything besides /v1/messages (embeddings, rerank, or any future API path a
-// provider adds) has no translation defined -- route it and forward as-is.
-async function handleGeneric(req, res, config, correlationId, senderCorrelationId) {
-  const body = JSON.parse(await readBody(req));
-  const { rule, endpoint, error } = route(body, config);
+// Delivers one already-fully-resolved (rule, endpoint, body) attempt,
+// gently retrying connection-level failures (RETRY_ATTEMPTS times,
+// RETRY_DELAY_MS apart) before giving up, and reporting the outcome to the
+// global per-model health state keyed by `body.model`. This is purely the
+// reachability layer -- capability matching happens before this is called
+// and never reaches it, so a capability mismatch never touches retries or
+// the circuit breaker.
+//
+// Only errors tagged `retryable` (thrown by forward()/deliverOpenAI() right
+// where the upstream fetch itself failed -- refused, DNS, timeout) count as
+// "this model is unreachable." Anything else (a translation bug, a malformed
+// upstream body) means the model answered but something downstream broke --
+// retrying won't fix that and the breaker shouldn't punish the model for it,
+// so it's rethrown immediately, same as if none of this retry/chain
+// machinery existed.
+// First 120 chars of an error's message -- enough to identify the failure
+// without risking anything longer (a stray upstream body echoed into a
+// message, say) ending up in the daily log.
+function msgPreview(message) {
+  return (message || "").slice(0, 120);
+}
+
+async function attemptDelivery(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId, sessionId) {
+  const model = body.model;
+  const logBase = { correlationId, "sender-correlation-id": senderCorrelationId, model };
+  let lastErr;
+  for (let attempt = 0; attempt <= health.RETRY_ATTEMPTS; attempt++) {
+    try {
+      await deliverToEndpoint(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId);
+      const { probeSucceeded } = health.recordSuccess(model);
+      if (sessionId) cacheState.recordSend(sessionId, model);
+      if (probeSucceeded) {
+        logRequest({ ...logBase, logtype: "breaker_probe_success", level: LEVEL.INFO });
+      }
+      return { ok: true };
+    } catch (err) {
+      if (!err.retryable) throw err;
+      lastErr = err;
+      logRequest({
+        ...logBase,
+        logtype: "retry_failure",
+        level: LEVEL.WARN,
+        attempt: attempt + 1,
+        errorCode: err.code || err.name || undefined,
+        message: msgPreview(err.message),
+      });
+      if (attempt < health.RETRY_ATTEMPTS) await health.sleep(health.RETRY_DELAY_MS);
+    }
+  }
+  const { breakerOpened, probeFailed } = health.recordFailure(model);
+  logRequest({
+    ...logBase,
+    logtype: "failure",
+    level: LEVEL.ERROR,
+    errorCode: lastErr.code || lastErr.name || undefined,
+    message: msgPreview(lastErr.message),
+  });
+  if (breakerOpened) {
+    logRequest({ ...logBase, logtype: "breaker_open", level: LEVEL.ERROR, message: msgPreview(lastErr.message) });
+  }
+  if (probeFailed) {
+    logRequest({ ...logBase, logtype: "breaker_probe_failure", level: LEVEL.WARN, message: msgPreview(lastErr.message) });
+  }
+  return { ok: false, reason: lastErr.message };
+}
+
+// A model fallback chain (`chain: "a=>b=>c"` on a rule): try each full
+// model string left to right. A link is skipped -- no network call, no
+// retry, no breaker impact -- when its resolved endpoint can't handle this
+// request's content (capability mismatch) or is presently known-down
+// (circuit open). Otherwise it's attempted for real via attemptDelivery,
+// which is what can mark it down for everyone else.
+async function attemptChain(req, res, chain, body, config, correlationId, senderCorrelationId, sessionId) {
+  const presentMimeTypes = extractContentMimeTypes(body);
+  const skipped = [];
+  for (const model of chain) {
+    const { rule, endpoint, upModel, error } = route({ ...body, model }, config);
+    if (error) { skipped.push(`${model}: ${error}`); continue; }
+    const unsupported = unsupportedMimeTypes(endpoint, presentMimeTypes);
+    if (unsupported.length) { skipped.push(`${model}: doesn't support content type(s): ${unsupported.join(", ")}`); continue; }
+    if (!health.isAvailable(model)) { skipped.push(`${model}: circuit open (recently unreachable)`); continue; }
+    const result = await attemptDelivery(req, res, rule, endpoint, { ...body, model }, upModel, correlationId, senderCorrelationId, sessionId);
+    if (result.ok) return { ok: true };
+    skipped.push(`${model}: ${result.reason}`);
+  }
+  return { ok: false, reason: skipped.join("; ") };
+}
+
+// Every model name is a potential chain: split on "=>" up front, before any
+// rule matching, so each link gets matched against the normal prefix rules
+// independently -- same as a directly-requested model. Distinct from (and
+// composable with) a rule's own `chain` field, which lets config predefine
+// a chain behind a single model name. Returns true if it handled the
+// request (as a chain); false means the caller should fall through to
+// normal single-model routing.
+async function tryModelChain(req, res, body, config, correlationId, senderCorrelationId, sessionId) {
+  if (!body.model || !body.model.includes("=>")) return false;
+  const links = body.model.split("=>").map((s) => s.trim()).filter(Boolean);
+  if (links.length <= 1) return false;
+  const result = await attemptChain(req, res, links, body, config, correlationId, senderCorrelationId, sessionId);
+  if (result.ok) return true;
+  logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error: result.reason });
+  sendError(res, 502, `No reachable model in chain "${links.join(" => ")}": ${result.reason}`, correlationId);
+  return true;
+}
+
+async function handleMessages(req, res, config, correlationId, senderCorrelationId, sessionId) {
+  let body = JSON.parse(await readBody(req));
+
+  if (await tryModelChain(req, res, body, config, correlationId, senderCorrelationId, sessionId)) return;
+
+  let { rule, endpoint, upModel, error } = route(body, config);
   if (error) {
     logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error });
     return sendError(res, rule ? 500 : 400, error, correlationId);
   }
-  return forward(req, res, req.url, body, rule, endpoint, correlationId, senderCorrelationId);
+
+  const chain = parseChain(rule);
+  if (chain) {
+    const result = await attemptChain(req, res, chain, body, config, correlationId, senderCorrelationId, sessionId);
+    if (result.ok) return;
+    logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error: result.reason });
+    return sendError(res, 502, `No reachable model in chain "${chain.join(" => ")}": ${result.reason}`, correlationId);
+  }
+
+  // Content-capability check: does the matched endpoint's declared
+  // mimeTypes allowlist (if any -- undefined means "supports everything",
+  // today's default) cover what's actually in this request? An endpoint
+  // that hasn't opted into mimeTypes is unaffected by any of this.
+  const presentMimeTypes = extractContentMimeTypes(body);
+  const unsupported = unsupportedMimeTypes(endpoint, presentMimeTypes);
+  if (unsupported.length) {
+    if (rule.fallback) {
+      const fallbackBody = { ...body, model: rule.fallback };
+      const retry = route(fallbackBody, config);
+      // One hop only -- if the fallback itself can't handle the content
+      // either (or doesn't resolve), forward to the originally-matched
+      // endpoint as before rather than chaining or failing outright; the
+      // model may still answer usefully even if it can't see the image.
+      if (!retry.error && unsupportedMimeTypes(retry.endpoint, presentMimeTypes).length === 0) {
+        body = fallbackBody;
+        rule = retry.rule;
+        endpoint = retry.endpoint;
+        upModel = retry.upModel;
+      }
+    } else {
+      logRequest({
+        correlationId,
+        "sender-correlation-id": senderCorrelationId,
+        model: body.model,
+        status: "routing_error",
+        error: `unsupported content type(s): ${unsupported.join(", ")}`,
+      });
+      return sendError(
+        res,
+        400,
+        `Endpoint "${rule.endpoint}" doesn't support content type(s): ${unsupported.join(", ")}. Configure a "fallback" on rule "${rule.match}" to reroute automatically.`,
+        correlationId
+      );
+    }
+  }
+
+  const result = await attemptDelivery(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId, sessionId);
+  if (result.ok) return;
+  logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error: result.reason });
+  return sendError(res, result.reason.includes("upstream timeout") ? 504 : 502, result.reason, correlationId);
+}
+
+// Anything besides /v1/messages (embeddings, rerank, or any future API path a
+// provider adds) has no translation defined -- route it and forward as-is.
+async function handleGeneric(req, res, config, correlationId, senderCorrelationId, sessionId) {
+  const body = JSON.parse(await readBody(req));
+
+  if (await tryModelChain(req, res, body, config, correlationId, senderCorrelationId, sessionId)) return;
+
+  const { rule, endpoint, upModel, error } = route(body, config);
+  if (error) {
+    logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error });
+    return sendError(res, rule ? 500 : 400, error, correlationId);
+  }
+  return forward(req, res, req.url, body, rule, endpoint, upModel, correlationId, senderCorrelationId);
+}
+
+// Every model this process has routed a request to since it started, plus
+// its current circuit-breaker state (closed/open/half-open, failure count,
+// and -- if open -- how long until a probe is let through again) -- plus
+// today's failure/retry/breaker events from the daily log, for troubleshooting
+// without having to go find and tail the log file directly.
+function handleStatus(res) {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ models: health.listState(), todayErrors: readTodayEvents() }, null, 2));
+}
+
+// Reports whether a provider's prompt cache is expected to still be live for
+// a given (session, model) pair, so an agent can decide whether to keep
+// growing its context or truncate and rebuild. Walks the same fallback chain
+// as a real request and answers for the first model that isn't circuit-open
+// -- that's the model that would actually receive the next request. No ready
+// model in the chain is a distinct failure (503), not a silent "expired".
+async function handleCacheStatus(req, res, config, correlationId, sessionId) {
+  const body = JSON.parse(await readBody(req));
+  const links = String(body.model || "").split("=>").map((s) => s.trim()).filter(Boolean);
+  if (!links.length || !sessionId) {
+    return sendError(res, 400, `Request requires "model" in the body and an "x-session-id" header`, correlationId);
+  }
+  for (const model of links) {
+    const { rule, endpoint, error } = route({ model }, config);
+    if (error) continue;
+    if (!health.isAvailable(model)) continue;
+    const ttlMs = endpoint.cacheTtlMs ?? cacheState.DEFAULT_TTL_MS;
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end(JSON.stringify({ model, cache: cacheState.status(sessionId, model, ttlMs) }));
+  }
+  return sendError(res, 503, `No available model in chain "${links.join(" => ")}"`, correlationId);
+}
+
+// Named model roles: any rule whose match is an exact "role/<name>" string
+// (not a wildcard) is a caller-facing alias -- callers set model:"role/cheap-worker"
+// instead of a literal provider/model string, and what that alias actually
+// resolves to is edited here, in config.json, in one place. GET /aliases
+// answers "what does role/X mean right now" without needing config.json
+// access -- see README's "Named model roles" section for the convention.
+function handleAliases(res, config) {
+  const aliases = {};
+  for (const rule of config.rules) {
+    if (!rule.match.startsWith("role/") || rule.match.endsWith("/*")) continue;
+    const { rule: terminalRule, model } = resolveRoute(config.rules, rule.match);
+    const endpoint = terminalRule && resolveEndpoint(config, terminalRule);
+    aliases[rule.match] = {
+      endpoint: terminalRule?.endpoint ?? null,
+      target: endpoint?.target ?? null,
+      model,
+    };
+  }
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ aliases }, null, 2));
 }
 
 export function startServer(port) {
@@ -332,14 +573,30 @@ export function startServer(port) {
     if (req.method === "GET" && (req.url === "/readme" || req.url === "/")) {
       return handleReadme(res, loadConfig());
     }
+    if (req.method === "GET" && req.url === "/status") {
+      return handleStatus(res);
+    }
+    if (req.method === "GET" && req.url === "/aliases") {
+      return handleAliases(res, loadConfig());
+    }
     if (req.method === "POST") {
       const config = loadConfig();
       const correlationId = crypto.randomUUID();
       const senderCorrelationId = req.headers["x-correlation-id"] || undefined;
+      const sessionId = req.headers["x-session-id"] || undefined;
       res.setHeader("x-request-id", correlationId); // let the caller correlate too, not just the log
+      if (req.url === "/cache-status") {
+        try {
+          await handleCacheStatus(req, res, config, correlationId, sessionId);
+        } catch (err) {
+          if (!res.headersSent) res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: err.message, correlationId } }));
+        }
+        return;
+      }
       const handler = req.url === "/v1/messages" ? handleMessages : handleGeneric;
       try {
-        await handler(req, res, config, correlationId, senderCorrelationId);
+        await handler(req, res, config, correlationId, senderCorrelationId, sessionId);
       } catch (err) {
         const status = err.message?.includes("upstream timeout") ? 504 : 502;
         if (!res.headersSent) res.writeHead(status, { "content-type": "application/json" });

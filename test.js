@@ -3,9 +3,10 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { findRule, upstreamModel, resolveEndpoint, resolveShape } from "./lib/match.js";
+import { findRule, upstreamModel, resolveRoute, resolveEndpoint, resolveShape, parseChain } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 import { isMimeSupported, extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
+import { isAvailable, recordFailure, recordSuccess, resetHealth } from "./lib/health.js";
 
 const config = {
   endpoints: {
@@ -32,6 +33,47 @@ const shadowed = [config.rules[1], config.rules[0]]; // ollama/* before ollama/s
 assert.strictEqual(resolveEndpoint(config, findRule(shadowed, "ollama/special")).target, "http://localhost:11434");
 
 assert.strictEqual(upstreamModel(config.rules[1], "ollama/kimi-k2.6:cloud"), "kimi-k2.6:cloud");
+
+// resolveRoute: an alias (rewriteModel) can point at another alias, resolved
+// recursively, and activeWindow gates which of two same-match rules fires
+const roleRules = [
+  { match: "role/writer", endpoint: "a", activeWindow: { days: [1, 2, 3, 4, 5], startUtc: 12, endUtc: 18 }, rewriteModel: "role/writer-peak" },
+  { match: "role/writer", endpoint: "b", rewriteModel: "role/writer-offpeak" },
+  { match: "role/writer-peak", endpoint: "fireworks", rewriteModel: "gpt-oss-120b" },
+  { match: "role/writer-offpeak", endpoint: "ollama", rewriteModel: "deepseek-v4-flash:cloud" },
+];
+const peak = resolveRoute(roleRules, "role/writer", new Date("2026-09-17T13:00:00Z")); // Thursday, in window
+assert.strictEqual(peak.rule.endpoint, "fireworks");
+assert.strictEqual(peak.model, "gpt-oss-120b");
+const offPeak = resolveRoute(roleRules, "role/writer", new Date("2026-09-17T20:00:00Z")); // Thursday, outside window
+assert.strictEqual(offPeak.rule.endpoint, "ollama");
+assert.strictEqual(offPeak.model, "deepseek-v4-flash:cloud");
+const weekend = resolveRoute(roleRules, "role/writer", new Date("2026-09-19T13:00:00Z")); // Saturday
+assert.strictEqual(weekend.rule.endpoint, "ollama");
+// a misconfigured cycle terminates via maxHops instead of hanging
+const cyclic = [
+  { match: "role/a", endpoint: "x", rewriteModel: "role/b" },
+  { match: "role/b", endpoint: "y", rewriteModel: "role/a" },
+];
+assert.doesNotThrow(() => resolveRoute(cyclic, "role/a"));
+
+// parseChain: splits a rule's "chain" field on "=>", trims whitespace, null when absent
+assert.deepStrictEqual(parseChain({ chain: "a/x=>b/y" }), ["a/x", "b/y"]);
+assert.deepStrictEqual(parseChain({ chain: " a/x => b/y => c/z " }), ["a/x", "b/y", "c/z"]);
+assert.strictEqual(parseChain({}), null);
+assert.strictEqual(parseChain({ match: "a/*" }), null);
+
+// health: circuit breaker opens once failures reach the threshold, and a
+// single success fully closes it again (BREAKER_THRESHOLD default is 3).
+resetHealth();
+assert.strictEqual(isAvailable("m"), true, "unknown model starts available");
+recordFailure("m");
+recordFailure("m");
+assert.strictEqual(isAvailable("m"), true, "still under the failure threshold");
+recordFailure("m");
+assert.strictEqual(isAvailable("m"), false, "breaker opens once the threshold is reached");
+recordSuccess("m");
+assert.strictEqual(isAvailable("m"), true, "a success fully closes the breaker");
 
 // resolveShape: prefer anthropic (no conversion) when accepted, else openai, else null
 assert.strictEqual(resolveShape({ shapes: ["anthropic"] }), "anthropic");
@@ -382,6 +424,163 @@ assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
   routerServer.close();
   textOnlyUpstream.close();
   visionUpstream.close();
+  fs.unlinkSync(tmp);
+}
+
+// model fallback chains, end to end: an unreachable first link is skipped
+// (after gentle retries) in favor of the next link in the same request.
+{
+  function fakeUpstream(received) {
+    return new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        let chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          received.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: "x", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], model: "x", stop_reason: "end_turn", usage: {} }));
+        });
+      });
+      server.listen(0, () => resolve(server));
+    });
+  }
+
+  function jsonRequest(port, body) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { port, path: "/v1/messages", method: "POST", headers: { "content-type": "application/json" } },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+        }
+      );
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
+    });
+  }
+
+  // Nothing is listening on this port -- connecting to it refuses immediately.
+  const dead = await fakeUpstream([]);
+  const deadPort = dead.address().port;
+  await new Promise((resolve) => dead.close(resolve));
+
+  const upReceived = [];
+  const up = await fakeUpstream(upReceived);
+
+  const tmp = path.join(os.tmpdir(), `prefixrouter-chain-test-${process.pid}.json`);
+  process.env.PREFIXROUTER_CONFIG = tmp;
+  const { saveConfig } = await import("./lib/config.js");
+  saveConfig({
+    port: 0,
+    endpoints: {
+      down: { target: `http://127.0.0.1:${deadPort}`, shapes: ["anthropic"] },
+      up: { target: `http://localhost:${up.address().port}`, shapes: ["anthropic"] },
+    },
+    rules: [
+      { match: "down/*", endpoint: "down", stripPrefix: true },
+      { match: "up/*", endpoint: "up", stripPrefix: true },
+      { match: "chain/x", endpoint: "up", chain: "down/x => up/x" },
+    ],
+  });
+
+  const { startServer } = await import("./server.js");
+  const routerServer = startServer(0);
+  await new Promise((resolve) => routerServer.on("listening", resolve));
+  const routerPort = routerServer.address().port;
+
+  const result = await jsonRequest(routerPort, { model: "chain/x", messages: [{ role: "user", content: "hi" }] });
+  assert.strictEqual(result.status, 200, "falls through to the next chain link when the first is unreachable");
+  assert.strictEqual(upReceived.length, 1, "the reachable link received the request");
+  assert.strictEqual(upReceived[0].model, "x", "chain link went through its own rule's stripPrefix, same as any other rule");
+
+  routerServer.close();
+  up.close();
+  fs.unlinkSync(tmp);
+}
+
+// lib/cacheState.js: no record reads as expired (not a distinct "none"
+// state), a fresh record is live, and it goes expired again past the TTL.
+{
+  const { recordSend, status, resetCacheState } = await import("./lib/cacheState.js");
+  resetCacheState();
+  assert.strictEqual(status("s1", "anthropic/sonnet", 1000), "expired", "no record ever sent reads as expired");
+  recordSend("s1", "anthropic/sonnet");
+  assert.strictEqual(status("s1", "anthropic/sonnet", 1000), "live");
+  assert.strictEqual(status("s1", "anthropic/haiku", 1000), "expired", "cache is per-model, switching models is a miss");
+  assert.strictEqual(status("s1", "anthropic/sonnet", -1), "expired", "past the TTL reads as expired");
+  resetCacheState();
+}
+
+// /cache-status, end to end: reports live/expired for the first ready model
+// in a fallback chain, keyed per (session, model), and 503s when nothing in
+// the chain is reachable.
+{
+  function jsonRequest(port, requestPath, body, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { port, path: requestPath, method: "POST", headers: { "content-type": "application/json", ...headers } },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+        }
+      );
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
+    });
+  }
+
+  function fakeUpstream() {
+    return new Promise((resolve) => {
+      const server = http.createServer((req, res) => {
+        let chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: "x", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], model: "x", stop_reason: "end_turn", usage: {} }));
+        });
+      });
+      server.listen(0, () => resolve(server));
+    });
+  }
+
+  const up = await fakeUpstream();
+
+  const tmp = path.join(os.tmpdir(), `prefixrouter-cachestatus-test-${process.pid}.json`);
+  process.env.PREFIXROUTER_CONFIG = tmp;
+  const { saveConfig } = await import("./lib/config.js");
+  saveConfig({
+    port: 0,
+    endpoints: {
+      up: { target: `http://localhost:${up.address().port}`, shapes: ["anthropic"], cacheTtlMs: 60_000 },
+    },
+    rules: [{ match: "up/*", endpoint: "up", stripPrefix: true }],
+  });
+
+  const { startServer } = await import("./server.js");
+  const routerServer = startServer(0);
+  await new Promise((resolve) => routerServer.on("listening", resolve));
+  const routerPort = routerServer.address().port;
+
+  const headers = { "x-session-id": "sess1" };
+  const before = await jsonRequest(routerPort, "/cache-status", { model: "up/x" }, headers);
+  assert.strictEqual(before.status, 200);
+  assert.strictEqual(before.body.cache, "expired", "never sent under this session/model -> expired");
+
+  await jsonRequest(routerPort, "/v1/messages", { model: "up/x", messages: [{ role: "user", content: "hi" }] }, headers);
+
+  const after = await jsonRequest(routerPort, "/cache-status", { model: "up/x" }, headers);
+  assert.strictEqual(after.body.cache, "live", "a successful send under this session/model is now live");
+
+  const otherSession = await jsonRequest(routerPort, "/cache-status", { model: "up/x" }, { "x-session-id": "sess2" });
+  assert.strictEqual(otherSession.body.cache, "expired", "cache state doesn't leak across sessions");
+
+  const noModel = await jsonRequest(routerPort, "/cache-status", { model: "nope/x" }, headers);
+  assert.strictEqual(noModel.status, 503, "no available model in the chain is a distinct failure, not a silent expired");
+
+  routerServer.close();
+  up.close();
   fs.unlinkSync(tmp);
 }
 

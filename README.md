@@ -19,7 +19,7 @@ export OPENAI_API_KEY=sk-...
 ./prefixrouter serve
 ```
 
-First run auto-creates `config.json` (gitignored) from the tracked `config.default.json`, which ships with `anthropic/*`, `openai/*`, and `ollama/*` already configured. Then:
+First run auto-creates `config.json` (gitignored) from the tracked `config.default.json`, which ships with `anthropic/*`, `openai/*`, `ollama/*`, and `lmstudio/*` already configured. Then:
 
 ```bash
 curl -X POST http://localhost:8787/v1/messages \
@@ -62,6 +62,8 @@ Config has two parts:
 
 **Per-rule credentials**: a rule can override its endpoint's `apiKey`/`apiKeyEnv`, so one endpoint definition can be reused with different accounts for different prefixes.
 
+**`extraBody`** (per rule, OpenAI-shape endpoints only) — an object merged onto every outgoing request body for this rule, letting one physical backend be addressed under multiple prefixes with different generation behavior. E.g. `lmstudio-qwen/*` targets the same `lmstudio` endpoint as `lmstudio/*` but adds `{"enable_thinking": false}` to suppress Qwen3's chain-of-thought output — no separate endpoint needed just to vary a request flag.
+
 ## Content capability + fallback routing
 
 Not every model behind an endpoint can see every content type a caller might send — a genuinely text-only model asked to look at an image is the case this covers. It's about the specific model configured for a rule, not the endpoint's provider in general: vision support varies model-to-model even behind the same endpoint (e.g. many but not all Ollama models), so only declare `mimeTypes` for a rule/endpoint whose actual model you know lacks it. Two config fields handle this:
@@ -87,6 +89,78 @@ With this config, `local/some-text-only-model` handles a plain-text request norm
 For a model that genuinely does support vision but is only reachable through the `"openai"` shape (e.g. Ollama's OpenAI-compatible endpoint), don't declare `mimeTypes` at all — `toOpenAIRequest` (`lib/translate.js`) already carries `image` content blocks through to OpenAI's `image_url` format, including images arriving via a `tool_result` (see below).
 
 **No `fallback` configured and the content is unsupported** → the request fails immediately with a clear `400` naming the missing capability and which rule needs a `fallback`, instead of silently dropping the content and producing a confusing error from the upstream later.
+
+## Model fallback chains
+
+A rule can list a `chain` of full model strings instead of resolving to a single endpoint — tried left to right, each one going through the normal routing pipeline (its own rule, its own `stripPrefix`/etc.) exactly as if that model had been requested directly:
+
+```json
+{ "match": "smart/x", "endpoint": "fireworks", "chain": "fireworks/gpt-oss-20b=>ollama/gemma3:27b-cloud=>anthropic/claude-haiku-4-5" }
+```
+
+(`endpoint` is still required for config validity but is unused when `chain` is present.)
+
+This is about **reachability**, not content capability — a different problem from `fallback` above, so the two are separate fields: `fallback` reroutes once, only when the request's content doesn't fit what the matched endpoint's model can see; `chain` tries however many links are listed, whenever a link is down, however that request's content shape does or doesn't matter for that particular link. A chain link is skipped straight away — no network call — if its endpoint can't handle the request's content either; that's not treated as an outage.
+
+**Reachability state is global and shared**, not per-request: the router keeps an in-memory health record per model. The first time a request finds a link unreachable, it retries that link gently a couple of times, then gives up on it for *this* request and moves to the next link. Once a model has failed enough recent requests, it trips a circuit breaker — later requests (any caller) skip straight past it without paying the retry cost again, for a backoff window that grows (with jitter) each time a recovery probe still fails, capped at a maximum. A single success — including that recovery probe — fully closes the breaker.
+
+Tune it via environment variables (e.g. in `.env`, loaded automatically on `prefixrouter serve`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PREFIXROUTER_RETRY_ATTEMPTS` | `2` | Extra gentle retries on a link before giving up on it for this request |
+| `PREFIXROUTER_RETRY_DELAY_MS` | `200` | Delay between those retries |
+| `PREFIXROUTER_BREAKER_THRESHOLD` | `3` | Consecutive request-level failures before a model's breaker opens |
+| `PREFIXROUTER_BACKOFF_BASE_MS` | `1000` | Initial backoff window once the breaker opens |
+| `PREFIXROUTER_BACKOFF_MAX_MS` | `60000` | Backoff ceiling — it never waits longer than this between recovery probes |
+| `PREFIXROUTER_BACKOFF_JITTER_MS` | `500` | Random jitter (0 to this many ms) added to each backoff window |
+
+If every link in a chain is currently unreachable (or unresolvable, or all content-mismatched), the request fails with a `502` listing why each link was skipped. Health state lives only in memory — it resets on process restart, which is correct: a fresh process should re-probe everything once rather than trust stale state.
+
+## Named model roles
+
+A caller can be given a role name instead of a literal `provider/model` string, so that swapping which concrete model backs that role — after a deprecation, a price change, a quality regression — is a one-line edit here instead of a hunt through every place that ever hardcoded the old string.
+
+Convention: any rule whose `match` is an **exact** `role/<name>` string (not a `role/*` wildcard) is a caller-facing alias. Give it a `rewriteModel` so it resolves to a real upstream model id:
+
+```json
+{ "match": "role/cheap-worker", "endpoint": "fireworks", "rewriteModel": "accounts/fireworks/models/gpt-oss-120b" }
+```
+
+A caller then sets `"model": "role/cheap-worker"` and never needs to know or care what's actually behind it. `GET /aliases` lists every currently-defined role and what it resolves to:
+
+```bash
+curl -s http://localhost:8787/aliases
+```
+
+```json
+{
+  "aliases": {
+    "role/cheap-worker": {
+      "endpoint": "fireworks",
+      "target": "https://api.fireworks.ai/inference",
+      "model": "accounts/fireworks/models/gpt-oss-120b"
+    }
+  }
+}
+```
+
+This is the answer to "what model is actually backing X right now" — query it instead of keeping a second, driftable record (a doc, a vault note) of what a role currently means.
+
+A role's `rewriteModel` can point at *another* role instead of a literal model id — resolution keeps re-matching the result against the rule list until it stops changing (8-hop cap, so a misconfigured cycle fails closed instead of hanging), so a role is free to alias to a role that switches provider entirely. Combined with `activeWindow` (below), this is how a caller-facing role can mean a completely different provider/model at different times of day:
+
+```json
+{ "match": "role/writer", "activeWindow": { "days": [1,2,3,4,5], "startUtc": 12, "endUtc": 18 }, "endpoint": "fireworks", "rewriteModel": "role/writer-peak" },
+{ "match": "role/writer", "endpoint": "ollama", "rewriteModel": "role/writer-offpeak" },
+{ "match": "role/writer-peak", "endpoint": "fireworks", "rewriteModel": "accounts/fireworks/models/gpt-oss-120b" },
+{ "match": "role/writer-offpeak", "endpoint": "ollama", "rewriteModel": "deepseek-v4-flash:cloud" }
+```
+
+Callers always just set `"model": "role/writer"`; which pair of rules fires (and therefore which provider answers) depends on wall-clock time at request time. `GET /aliases` reports the fully-resolved terminal model, not the intermediate alias name.
+
+**`activeWindow`** (per rule) — gates a rule to specific UTC hours/weekdays: `{ "days": [0-6, Sun=0], "startUtc": <hour>, "endUtc": <hour> }`. A rule outside its window is skipped as if it didn't match, falling through to the next rule with the same (or a broader) `match` pattern — so list the time-gated rule first and an unconditional rule of the same pattern after it as the default. `endUtc < startUtc` wraps past midnight UTC. Useful for anything that's priced or rate-limited differently by time of day (e.g. Ollama Cloud's weekday 12:00–18:00 UTC peak window) without needing to change config on a timer.
+
+`/aliases` only ever shows the *current* mapping, though — it has no memory of what was tried before or how it went. Keep that history in `docs/alias-notes.md`, one section per role, noting what model backed it, for how long, and any quality observations — so a future swap decision isn't made blind.
 
 ## CLI
 
@@ -173,6 +247,11 @@ Plain `node:assert` script (`test.js`) — no test framework. Covers rule matchi
 
 Note: the client sends whatever model name it's configured to use, so this only routes traffic that matches a rule. Claude Code, for instance, sends its own model names (e.g. `claude-sonnet-5`) with no prefix — add a matching rule (or configure the tool's model setting to use a prefix you've mapped) before pointing it at the router.
 
+## Roadmap
+
+- **Failure-triggered fallback** — `fallback` today only fires on unsupported content (`mimeTypes`). Extend it (or add a sibling field, e.g. `fallbackOnError`) to also reroute on upstream error/timeout/non-2xx, so a rule can name a backup endpoint when its primary is down or flaky (e.g. Fireworks intermittently failing to serve a model). Same one-hop, no-loop semantics as the existing fallback.
+- **Chained model-string fallback list** — alternative shape for the above: `model` (or `match`) as a `=>`-separated chain, e.g. `fireworks/deepseek-v4-flash=>fireworks/gpt-oss-20b=>ollama/gemma4-31b:cloud`. Router tries each in order on failure, walking down the chain instead of a single one-hop reroute. Would need its own loop/depth guard since it's N-hop, not one-hop like the `fallback` field above — pick one approach or reconcile them, don't ship both independently.
+
 ## Project layout
 
 ```
@@ -184,7 +263,7 @@ lib/match.js      Rule matching, endpoint/shape resolution, model rewriting
 lib/translate.js  Anthropic <-> OpenAI request/response/stream translation
 lib/config.js     Load/save config.json, auto-provision from config.default.json
 lib/log.js        JSONL request logging, day-rotated, 2-day retention (see Logging above)
-config.default.json  Tracked template (ships with anthropic/openai/ollama)
+config.default.json  Tracked template (ships with anthropic/openai/ollama/lmstudio)
 config.json       Your local config (gitignored, may hold credentials)
 logs/             Daily JSONL logs (gitignored)
 ```

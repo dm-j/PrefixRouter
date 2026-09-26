@@ -1,6 +1,17 @@
 #!/usr/bin/env node
-import { loadConfig, saveConfig, CONFIG_PATH } from "./lib/config.js";
-import { startServer } from "./server.js";
+// Load .env (retry/breaker/backoff tuning etc.) before anything reads
+// process.env -- ponytail: Node 22's built-in loader, no dotenv dependency.
+// Static imports run before any top-level code in this file (ESM hoisting),
+// so lib/config.js and server.js are imported dynamically, after loadEnvFile,
+// to guarantee .env is in process.env before their module-init code reads it.
+try {
+  process.loadEnvFile();
+} catch {
+  // no .env file -- fine, everything has a built-in default
+}
+
+const { loadConfig, saveConfig, CONFIG_PATH } = await import("./lib/config.js");
+const { startServer } = await import("./server.js");
 
 function parseFlags(argv) {
   const flags = {};

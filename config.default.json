@@ -5,22 +5,31 @@
       "target": "https://api.anthropic.com",
       "shapes": ["anthropic"],
       "apiKeyEnv": "ANTHROPIC_API_KEY",
-      "requestTransform": "anthropicStrict"
+      "requestTransform": "anthropicStrict",
+      "cacheTtlMs": 300000
     },
     "openai": {
       "target": "https://api.openai.com",
       "shapes": ["openai"],
-      "apiKeyEnv": "OPENAI_API_KEY"
+      "apiKeyEnv": "OPENAI_API_KEY",
+      "cacheTtlMs": 300000
     },
     "ollama": {
       "target": "http://localhost:11434",
       "shapes": ["openai"],
-      "responseTransform": "ollama"
+      "responseTransform": "ollama",
+      "cacheTtlMs": 3600000
+    },
+    "lmstudio": {
+      "target": "http://localhost:1234",
+      "shapes": ["openai"],
+      "cacheTtlMs": 3600000
     }
   },
   "rules": [
     { "match": "anthropic/*", "endpoint": "anthropic", "stripPrefix": true },
     { "match": "openai/*", "endpoint": "openai", "stripPrefix": true },
-    { "match": "ollama/*", "endpoint": "ollama", "stripPrefix": true }
+    { "match": "ollama/*", "endpoint": "ollama", "stripPrefix": true },
+    { "match": "lmstudio/*", "endpoint": "lmstudio", "stripPrefix": true }
   ]
 }
