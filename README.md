@@ -226,6 +226,14 @@ jq -s -r 'sort_by(-.durationMs) | .[:10][] | "\(.durationMs)ms \(.endpoint) \(.m
 jq -r '.endpoint' logs/*.jsonl | sort | uniq -c | sort -rn
 ```
 
+### Usage history and `stats`
+
+`request-stats` and `retry_failure` events are also written to `logs/usage.db` (SQLite, kept indefinitely — the JSONL files are just the 5-day debug trail). `prefixrouter stats [--days 7] [--by day,endpoint,model,simple]` prints a Markdown table: requests/ok/fail/retries, uncached vs cached input, output, cache share, average cached/uncached tokens per request, avg/p50/p95 latency, p95 time-to-first-token, cost.
+
+**`simpleName`** (per rule, optional) — a short label recorded with every request through that rule, so the same model served by different providers can be compared like-for-like: give `fireworks/gpt-oss-120b` and `ollama/gpt-oss:120b-cloud` both `"simpleName": "gpt-oss-120b"`, then `stats --by day,simple`. Rules without one fall back to the upstream model name. Set it on exact-match or role rules, not a `prefix/*` wildcard (that would lump every model under it together).
+
+**Cost** comes from an optional `prices.json` in the repo root (USD per million tokens, keyed by upstream model: `{ "input", "cacheRead", "cacheWrite", "output" }`); unpriced models show whatever cost the log carried (Claude models only). Prices are applied at query time, never stored, so re-pricing history is just editing the file.
+
 ## Egress proxy support
 
 Outbound `fetch()` calls honor `HTTPS_PROXY`/`NO_PROXY` via Node's native `--use-env-proxy` flag — no proxy-agent dependency. The bundled `./prefixrouter` script and `npm run serve` both set `HTTPS_PROXY` to a local auth-injecting proxy (e.g. OneCLI) by default; override the env var to point elsewhere, or unset it to fetch directly.

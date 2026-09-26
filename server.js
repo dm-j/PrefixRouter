@@ -120,6 +120,7 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
     model: body.model,
     upstreamModel: upModel,
     endpoint: rule.endpoint,
+    simpleName: rule.simpleName,
     target: hostOnly(endpoint.target),
     requestBytes: Buffer.byteLength(outBodyStr),
   };
@@ -244,6 +245,7 @@ async function deliverOpenAI(req, res, rule, endpoint, body, upModel, correlatio
     model: body.model,
     upstreamModel: upModel,
     endpoint: rule.endpoint,
+    simpleName: rule.simpleName,
     target: hostOnly(endpoint.target),
     requestBytes: Buffer.byteLength(oaBodyStr),
   };
@@ -354,7 +356,7 @@ function msgPreview(message) {
 
 async function attemptDelivery(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId, sessionId) {
   const model = body.model;
-  const logBase = { correlationId, "sender-correlation-id": senderCorrelationId, model };
+  const logBase = { correlationId, "sender-correlation-id": senderCorrelationId, model, upstreamModel: upModel, endpoint: rule.endpoint, simpleName: rule.simpleName };
   let lastErr;
   for (let attempt = 0; attempt <= health.RETRY_ATTEMPTS; attempt++) {
     try {

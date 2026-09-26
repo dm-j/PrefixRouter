@@ -8,6 +8,10 @@ import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./
 import { isMimeSupported, extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
 import { isAvailable, recordFailure, recordSuccess, resetHealth } from "./lib/health.js";
 
+// keep test traffic out of the real logs/ + usage.db (LOG_DIR is read when lib/log.js loads;
+// server.js, which pulls it in, is only imported dynamically below, after this line)
+process.env.PREFIXROUTER_LOG_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "prefixrouter-test-logs-"));
+
 const config = {
   endpoints: {
     anthropic: { target: "https://api.anthropic.com", shapes: ["anthropic"] },
