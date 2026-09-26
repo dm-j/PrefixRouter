@@ -232,7 +232,7 @@ jq -r '.endpoint' logs/*.jsonl | sort | uniq -c | sort -rn
 
 **`simpleName`** (per rule, optional) — a short label recorded with every request through that rule, so the same model served by different providers can be compared like-for-like: give `fireworks/gpt-oss-120b` and `ollama/gpt-oss:120b-cloud` both `"simpleName": "gpt-oss-120b"`, then `stats --by day,simple`. Rules without one fall back to the upstream model name. Set it on exact-match or role rules, not a `prefix/*` wildcard (that would lump every model under it together).
 
-**Cost** comes from an optional `prices.json` in the repo root (USD per million tokens, keyed by upstream model: `{ "input", "cacheRead", "cacheWrite", "output" }`); unpriced models show whatever cost the log carried (Claude models only). Prices are applied at query time, never stored, so re-pricing history is just editing the file.
+**Cost** comes from an optional `prices.json` in the repo root (USD per million tokens, keyed by upstream model: `{ "input", "cacheRead", "cacheWrite", "output" }`); unpriced models show whatever cost the log carried (Claude models only). Each event row in `usage.db` is stamped with the four rates in force when it was recorded (`priceIn`, `priceCacheRead`, `priceCacheWrite`, `priceOut`), and `stats` costs it at its own stamp — so changing `prices.json` only affects new traffic. Rows that predate a model's price (or the stamping itself) are stamped with the current rates the next time `stats` runs. To recost all history at today's prices, edit `prices.json` and run `stats --reprice`.
 
 ## Egress proxy support
 

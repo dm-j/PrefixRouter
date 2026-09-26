@@ -38,7 +38,7 @@ switch (cmd) {
   }
 
   case "stats": {
-    console.log(statsTable({ days: Number(flags.days) || 7, by: flags.by }));
+    console.log(statsTable({ days: Number(flags.days) || 7, by: flags.by, reprice: !!flags.reprice }));
     break;
   }
 
@@ -141,7 +141,7 @@ switch (cmd) {
 Usage:
   prefixrouter serve [--port 8787]
   prefixrouter list
-  prefixrouter stats [--days 7] [--by day,endpoint,model,simple]   (Markdown table to stdout)
+  prefixrouter stats [--days 7] [--by day,endpoint,model,simple] [--reprice]   (Markdown table to stdout)
   prefixrouter endpoint add --name <name> --target <url> --shapes <anthropic|openai|anthropic,openai> [--api-key-env NAME] [--api-key KEY]
   prefixrouter endpoint remove --name <name>
   prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]
