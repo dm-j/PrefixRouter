@@ -257,8 +257,13 @@ Note: the client sends whatever model name it's configured to use, so this only 
 
 ## Roadmap
 
-- **Failure-triggered fallback** — `fallback` today only fires on unsupported content (`mimeTypes`). Extend it (or add a sibling field, e.g. `fallbackOnError`) to also reroute on upstream error/timeout/non-2xx, so a rule can name a backup endpoint when its primary is down or flaky (e.g. Fireworks intermittently failing to serve a model). Same one-hop, no-loop semantics as the existing fallback.
-- **Chained model-string fallback list** — alternative shape for the above: `model` (or `match`) as a `=>`-separated chain, e.g. `fireworks/deepseek-v4-flash=>fireworks/gpt-oss-20b=>ollama/gemma4-31b:cloud`. Router tries each in order on failure, walking down the chain instead of a single one-hop reroute. Would need its own loop/depth guard since it's N-hop, not one-hop like the `fallback` field above — pick one approach or reconcile them, don't ship both independently.
+Shipped and removed from this list: content-capability `fallback`, `=>` model fallback chains, and connection-failure retry + circuit breaker (see above).
+
+- **Chain onward on HTTP errors** — today only network failures and timeouts trip retry/breaker/chain; an upstream `5xx` or `429` is passed straight through to the caller. Treat `5xx`/`429` as retryable too (only before any response bytes have been written, so not mid-stream), and honour `Retry-After` on `429`. Leave other `4xx` alone — those are the caller's or the config's problem, and chaining onward would just hide it.
+- **One price source** — `lib/usage.js` has a Claude-only price table that ignores cache read/write rates (cache reads are billed as full input), while `prices.json` has per-category rates for everything else. Fold the Claude models into `prices.json`, price the logged `costUsd` from it, and drop the hardcoded table.
+- **More per-request stats** (where the provider reports them) — reasoning tokens (currently hidden inside output tokens), output tokens/second, finish reason, and which chain link actually served a request (plus which were skipped).
+- **Name and price every routed model** — `role/code-worker` (`deepseek-v4.1-flash:cloud`) has no `simpleName` and no `prices.json` entry, so it shows under its raw name at $0.
+
 
 ## Project layout
 
