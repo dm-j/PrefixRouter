@@ -1,0 +1,3 @@
+{
+  "accounts/fireworks/models/gpt-oss-120b": { "input": 0.15, "cacheRead": 0.015, "cacheWrite": 0.15, "output": 0.60 }
+}
