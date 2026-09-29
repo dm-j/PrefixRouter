@@ -13,7 +13,7 @@ try {
 const { loadConfig, saveConfig, CONFIG_PATH } = await import("./lib/config.js");
 const { startServer } = await import("./server.js");
 const { statsTable } = await import("./lib/stats.js");
-const { addPrice, listPrices } = await import("./lib/db.js");
+const { addPrice, listPrices, addSubscription, listSubscriptions } = await import("./lib/db.js");
 
 function parseFlags(argv) {
   const flags = {};
@@ -28,7 +28,7 @@ function parseFlags(argv) {
 }
 
 const [, , cmd, sub, ...rest] = process.argv;
-const isEndpointCmd = cmd === "endpoint" || cmd === "price";
+const isEndpointCmd = cmd === "endpoint" || cmd === "price" || cmd === "subscription";
 const flags = parseFlags(isEndpointCmd ? rest : [sub, ...rest]);
 
 switch (cmd) {
@@ -40,6 +40,32 @@ switch (cmd) {
 
   case "stats": {
     console.log(statsTable({ days: Number(flags.days) || 7, by: flags.by }));
+    break;
+  }
+
+  case "burn": {
+    const { burnReport } = await import("./lib/stats.js");
+    const r = burnReport({ days: Number(flags.days) || 14 });
+    console.log(r.text);
+    process.exitCode = r.over ? 1 : 0; // nonzero when over budget, so cron/monitors can alert
+    break;
+  }
+
+  case "subscriptions": {
+    const rows = listSubscriptions();
+    const cols = ["id", "provider", "start", "end", "fee", "credit"];
+    const line = (c) => `| ${c.join(" | ")} |`;
+    console.log([line(cols), line(cols.map(() => "---")), ...rows.map((r) => line(cols.map((c) => r[c] ?? "")))].join("\n"));
+    break;
+  }
+
+  case "subscription": {
+    if (sub !== "add") { console.error("usage: prefixrouter subscription add --provider P --from YYYY-MM-DD [--to YYYY-MM-DD] --fee USD_PER_MONTH --credit USD_TOKEN_CREDIT_PER_MONTH"); process.exit(1); }
+    const num = (v) => (v === undefined || v === true ? undefined : Number(v));
+    try {
+      const r = addSubscription({ provider: flags.provider, from: flags.from, to: flags.to, fee: num(flags.fee), credit: num(flags.credit) });
+      console.log(`subscription added${r.closedOpenEnded ? ` (ended ${r.closedOpenEnded} open-ended record)` : ""}`);
+    } catch (err) { console.error(err.message); process.exit(1); }
     break;
   }
 
@@ -162,7 +188,9 @@ Usage:
   prefixrouter serve [--port 8787]
   prefixrouter list
   prefixrouter stats [--days 7] [--by day,simple,endpoint]   (Markdown table to stdout)
-  prefixrouter prices   |   price add --provider P --name UPSTREAM_MODEL --from YYYY-MM-DD [--to D] [--model FRIENDLY] --input N --cache-read N --cache-write N --output N
+  prefixrouter burn [--days 14]   (daily plan-credit use vs monthly credit / 30; exits 1 when over budget)
+  prefixrouter subscriptions   |   subscription add --provider P --from YYYY-MM-DD [--to D] --fee N --credit N
+  prefixrouter prices   |   price add--provider P --name UPSTREAM_MODEL --from YYYY-MM-DD [--to D] [--model FRIENDLY] --input N --cache-read N --cache-write N --output N
   prefixrouter endpoint add --name <name> --target <url> --shapes <anthropic|openai|anthropic,openai> [--api-key-env NAME] [--api-key KEY]
   prefixrouter endpoint remove --name <name>
   prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]

@@ -702,4 +702,42 @@ assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
   assert.strictEqual(priceLookup()(pm, "2030-01-10").in, 1, "the overlapped record is still there, untouched");
 }
 
+// flat-fee plan: fee split across each day by credit, idle days reported, burn vs monthly credit / 30
+{
+  const { recordEvent, addPrice, addSubscription, subscriptionLookup } = await import("./lib/db.js");
+  const { statsTable, burnReport } = await import("./lib/stats.js");
+  const cfg = path.join(process.env.PREFIXROUTER_LOG_DIR, "config.json");
+  fs.writeFileSync(cfg, JSON.stringify({ rules: [] }));
+  process.env.PREFIXROUTER_CONFIG = cfg;
+
+  const iso = (ago) => new Date(Date.now() - ago * 864e5).toISOString().slice(0, 10);
+  const dim = (day) => { const [y, m] = day.split("-").map(Number); return new Date(Date.UTC(y, m, 0)).getUTCDate(); };
+  const ev = (ago, id, inputTokens) => recordEvent({ "timestamp-utc": `${iso(ago)}T12:00:00.000Z`, logtype: "request-stats", correlationId: id, endpoint: "plan", upstreamModel: "pm", tokens: { inputTokens } });
+  addPrice({ provider: "plan", name: "pm", from: "2000-01-01", input: 1000 }); // $1000 per M input tokens = $0.001 per token
+  addSubscription({ provider: "plan", from: iso(5), fee: 30, credit: 90 }); // budget $3/day
+  // 4 days ago idle; 3, 2, 1 days ago each burn $5 (5000 tokens) in a 1:4 split, over the $3 budget
+  for (const ago of [3, 2, 1]) { ev(ago, `a${ago}`, 1000); ev(ago, `b${ago}`, 4000); }
+
+  const cell = (out, day, col) => {
+    const rows = out.split("\n").filter((l) => l.includes(`| ${day} | plan |`));
+    const head = out.split("\n")[0].split("|").map((s) => s.trim());
+    return rows.map((r) => Number(r.split("|")[head.indexOf(col)]));
+  };
+  const out = statsTable({ days: 6, by: "day,endpoint" });
+  const day1 = iso(1);
+  assert.ok(Math.abs(cell(out, day1, "costUsd")[0] - 30 / dim(day1)) < 1e-4, "a plan day's cost is exactly its fee share");
+  assert.ok(Math.abs(cell(out, day1, "creditUsd")[0] - 5) < 1e-4, "credit stays the token-priced value");
+  // plan starts 5 days ago: idle on days 5 and 4 ago and today (no events), $30/30 = $1 each
+  assert.match(out, /unused plan plan fee: \$3\.0000 over 3 idle days/, "idle days' fee is reported, not spread over busy days");
+
+  const b = burnReport({ days: 8 });
+  assert.strictEqual(b.over, true, "3 days over budget = over");
+  assert.match(b.text, /3 days in a row over — OVER BUDGET/);
+  assert.match(out, /WARNING plan: /, "stats carries the warning too");
+
+  addSubscription({ provider: "plan", from: iso(0), fee: 30, credit: 900 }); // bigger allowance from today; earlier plan ends yesterday
+  assert.strictEqual(subscriptionLookup()("plan", iso(1)).credit, 90);
+  assert.strictEqual(subscriptionLookup()("plan", iso(0)).credit, 900);
+}
+
 console.log("all tests passed");
