@@ -588,4 +588,36 @@ assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
   fs.unlinkSync(tmp);
 }
 
+// dated prices: provider_model join, open-ended / future / overlapping records, NULL -> 0
+{
+  const { recordEvent, addPrice, priceLookup } = await import("./lib/db.js");
+  const ev = (day, endpoint, model, simpleName) => recordEvent({ "timestamp-utc": `${day}T00:00:00.000Z`, logtype: "request-stats", correlationId: day + model, endpoint, upstreamModel: model, simpleName, tokens: { inputTokens: 1 } });
+  ev("2030-01-01", "prov", "up-model", "Friendly"); // unseen model auto-creates provider/model/join, no price yet
+  const pm = addPrice({ provider: "prov", name: "up-model", from: "2030-01-01", input: 1, output: 2 }).providerModelId; // cache columns left NULL
+  const price = () => priceLookup()(pm, "2030-01-01");
+  assert.deepStrictEqual(price(), { in: 1, cr: 0, cw: 0, out: 2 }, "NULL price columns coalesce to 0");
+  assert.strictEqual(priceLookup()(pm, "2029-12-31"), null, "before the first record: unpriced");
+
+  // a later open-ended change ends the earlier open-ended record the day before
+  assert.strictEqual(addPrice({ provider: "prov", name: "up-model", from: "2030-02-01", input: 5, output: 6 }).closedOpenEnded, 1);
+  const at = priceLookup();
+  assert.strictEqual(at(pm, "2030-01-31").in, 1, "old price through the day before the change");
+  assert.strictEqual(at(pm, "2030-02-01").in, 5, "new price from its start date");
+  assert.strictEqual(at(pm, "2099-01-01").in, 5, "NULL end date = until further notice");
+
+  // overlap: logged, both records kept, latest start wins
+  addPrice({ provider: "prov", name: "up-model", from: "2030-01-15", to: "2030-01-20", input: 9 });
+  const errs = [];
+  const origError = console.error;
+  console.error = (m) => errs.push(m);
+  const overlapped = priceLookup();
+  const p = overlapped(pm, "2030-01-16");
+  overlapped(pm, "2030-01-16");
+  console.error = origError;
+  assert.strictEqual(p.in, 9, "latest-start record wins an overlap");
+  assert.strictEqual(errs.length, 1, "overlap is logged once per provider_model+day");
+  assert.match(errs[0], /price overlap/);
+  assert.strictEqual(priceLookup()(pm, "2030-01-10").in, 1, "the overlapped record is still there, untouched");
+}
+
 console.log("all tests passed");

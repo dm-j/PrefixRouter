@@ -13,6 +13,7 @@ try {
 const { loadConfig, saveConfig, CONFIG_PATH } = await import("./lib/config.js");
 const { startServer } = await import("./server.js");
 const { statsTable } = await import("./lib/stats.js");
+const { addPrice, listPrices } = await import("./lib/db.js");
 
 function parseFlags(argv) {
   const flags = {};
@@ -27,7 +28,7 @@ function parseFlags(argv) {
 }
 
 const [, , cmd, sub, ...rest] = process.argv;
-const isEndpointCmd = cmd === "endpoint";
+const isEndpointCmd = cmd === "endpoint" || cmd === "price";
 const flags = parseFlags(isEndpointCmd ? rest : [sub, ...rest]);
 
 switch (cmd) {
@@ -38,7 +39,26 @@ switch (cmd) {
   }
 
   case "stats": {
-    console.log(statsTable({ days: Number(flags.days) || 7, by: flags.by, reprice: !!flags.reprice }));
+    console.log(statsTable({ days: Number(flags.days) || 7, by: flags.by }));
+    break;
+  }
+
+  case "prices": {
+    const rows = listPrices();
+    const cols = ["id", "provider", "providerModel", "model", "start", "end", "input", "cacheRead", "cacheWrite", "output"];
+    const line = (c) => `| ${c.join(" | ")} |`;
+    console.log([line(cols), line(cols.map(() => "---")), ...rows.map((r) => line(cols.map((c) => r[c] ?? "")))].join("\n"));
+    break;
+  }
+
+  case "price": {
+    if (sub !== "add") { console.error("usage: prefixrouter price add --provider P --name UPSTREAM_MODEL --from YYYY-MM-DD [--to YYYY-MM-DD] [--model FRIENDLY] --input N --cache-read N --cache-write N --output N"); process.exit(1); }
+    const num = (v) => (v === undefined || v === true ? undefined : Number(v));
+    try {
+      const r = addPrice({ provider: flags.provider, name: flags.name, model: flags.model, from: flags.from, to: flags.to,
+        input: num(flags.input), cacheRead: num(flags["cache-read"]), cacheWrite: num(flags["cache-write"]), output: num(flags.output) });
+      console.log(`price added for provider_model ${r.providerModelId}${r.closedOpenEnded ? ` (ended ${r.closedOpenEnded} open-ended record)` : ""}`);
+    } catch (err) { console.error(err.message); process.exit(1); }
     break;
   }
 
@@ -141,7 +161,8 @@ switch (cmd) {
 Usage:
   prefixrouter serve [--port 8787]
   prefixrouter list
-  prefixrouter stats [--days 7] [--by day,simple,endpoint] [--reprice]   (Markdown table to stdout)
+  prefixrouter stats [--days 7] [--by day,simple,endpoint]   (Markdown table to stdout)
+  prefixrouter prices   |   price add --provider P --name UPSTREAM_MODEL --from YYYY-MM-DD [--to D] [--model FRIENDLY] --input N --cache-read N --cache-write N --output N
   prefixrouter endpoint add --name <name> --target <url> --shapes <anthropic|openai|anthropic,openai> [--api-key-env NAME] [--api-key KEY]
   prefixrouter endpoint remove --name <name>
   prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]
