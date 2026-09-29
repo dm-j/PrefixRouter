@@ -1,5 +1,6 @@
 {
   "accounts/fireworks/models/gpt-oss-120b": { "input": 0.15, "cacheRead": 0.015, "cacheWrite": 0.15, "output": 0.60 },
   "glm-5.3-flash:cloud": { "input": 0.15, "cacheRead": 0.03, "cacheWrite": 0.15, "output": 0.50 },
-  "gemma4:31b-cloud": { "input": 0.14, "cacheRead": 0.05, "cacheWrite": 0.14, "output": 0.40 }
+  "gemma4:31b-cloud": { "input": 0.14, "cacheRead": 0.05, "cacheWrite": 0.14, "output": 0.40 },
+  "gpt-oss:120b-cloud": { "input": 0.15, "cacheRead": 0.014, "cacheWrite": 0.15, "output": 0.60 }
 }
