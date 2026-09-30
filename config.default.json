@@ -18,12 +18,14 @@
       "target": "http://localhost:11434",
       "shapes": ["openai"],
       "responseTransform": "ollama",
-      "cacheTtlMs": 3600000
+      "cacheTtlMs": 3600000,
+      "cacheProbe": "ollama-ps"
     },
     "lmstudio": {
       "target": "http://localhost:1234",
       "shapes": ["openai"],
-      "cacheTtlMs": 3600000
+      "cacheTtlMs": 3600000,
+      "cacheProbe": "lmstudio-state"
     }
   },
   "rules": [

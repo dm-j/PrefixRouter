@@ -12,6 +12,7 @@ import { extractUsage } from "./lib/usage.js";
 import { extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
 import * as health from "./lib/health.js";
 import * as cacheState from "./lib/cacheState.js";
+import { checkCache } from "./lib/cacheProbes.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -362,7 +363,7 @@ async function attemptDelivery(req, res, rule, endpoint, body, upModel, correlat
     try {
       await deliverToEndpoint(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId);
       const { probeSucceeded } = health.recordSuccess(model);
-      if (sessionId) cacheState.recordSend(sessionId, model);
+      if (sessionId) cacheState.recordSend(sessionId, cacheState.cacheKey(rule.endpoint, upModel));
       if (probeSucceeded) {
         logRequest({ ...logBase, logtype: "breaker_probe_success", level: LEVEL.INFO });
       }
@@ -526,7 +527,8 @@ function handleStatus(res) {
 }
 
 // Reports whether a provider's prompt cache is expected to still be live for
-// a given (session, model) pair, so an agent can decide whether to keep
+// a given (session, provider model) pair -- decided by the rule's/endpoint's
+// `cacheProbe` (lib/cacheProbes.js), TTL by default -- so an agent can decide whether to keep
 // growing its context or truncate and rebuild. Walks the same fallback chain
 // as a real request and answers for the first model that isn't circuit-open
 // -- that's the model that would actually receive the next request. No ready
@@ -538,12 +540,18 @@ async function handleCacheStatus(req, res, config, correlationId, sessionId) {
     return sendError(res, 400, `Request requires "model" in the body and an "x-session-id" header`, correlationId);
   }
   for (const model of links) {
-    const { rule, endpoint, error } = route({ model }, config);
+    const { rule, endpoint, upModel, error } = route({ model }, config);
     if (error) continue;
     if (!health.isAvailable(model)) continue;
-    const ttlMs = endpoint.cacheTtlMs ?? cacheState.DEFAULT_TTL_MS;
+    const { probe, cache } = await checkCache({
+      probe: rule.cacheProbe ?? endpoint.cacheProbe,
+      endpoint,
+      upModel,
+      lastSent: cacheState.lastSent(sessionId, cacheState.cacheKey(rule.endpoint, upModel)),
+      ttlMs: endpoint.cacheTtlMs ?? cacheState.DEFAULT_TTL_MS,
+    });
     res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ model, cache: cacheState.status(sessionId, model, ttlMs) }));
+    return res.end(JSON.stringify({ model, cache, probe }));
   }
   return sendError(res, 503, `No available model in chain "${links.join(" => ")}"`, correlationId);
 }

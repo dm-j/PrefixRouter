@@ -588,6 +588,88 @@ assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
   fs.unlinkSync(tmp);
 }
 
+// cache probes: ollama-ps / lmstudio-state against fake local servers, fallback to ttl when a
+// probe can't tell, and selection + key wiring through /cache-status
+{
+  const { checkCache } = await import("./lib/cacheProbes.js");
+  const { resetCacheState } = await import("./lib/cacheState.js");
+
+  let loaded = []; // what the fake /api/ps and /api/v0/models report
+  const local = await new Promise((resolve) => {
+    const s = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url === "/api/ps") return res.end(JSON.stringify({ models: loaded.map((m) => ({ name: m.id, model: m.id, expires_at: m.expires_at })) }));
+      if (req.url === "/api/v0/models") return res.end(JSON.stringify({ data: [{ id: "lm-model", state: loaded.length ? "loaded" : "not-loaded" }] }));
+      // anything else: a tiny anthropic-shaped reply, so the router can "send" to this endpoint
+      req.resume();
+      req.on("end", () => res.end(JSON.stringify({ id: "x", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], model: "x", stop_reason: "end_turn", usage: {} })));
+    });
+    s.listen(0, () => resolve(s));
+  });
+  const endpoint = { target: `http://localhost:${local.address().port}` };
+  const now = Date.now();
+  const soon = new Date(now + 60_000).toISOString(), past = new Date(now - 60_000).toISOString();
+  const ask = (probe, upModel, lastSent, ttlMs = 1000) => checkCache({ probe, endpoint, upModel, lastSent, ttlMs });
+
+  // ollama-ps: loaded + unexpired = live; unloaded (idle out / evicted) = expired, no matter how recent our send
+  loaded = [{ id: "gemma:e4b", expires_at: soon }];
+  assert.deepStrictEqual(await ask("ollama-ps", "gemma:e4b", now - 3_600_000), { probe: "ollama-ps", cache: "live" }, "no TTL: an hour-old send is still live while loaded");
+  assert.strictEqual((await ask("ollama-ps", "gemma:e4b", undefined)).cache, "expired", "never sent = nothing cached");
+  assert.strictEqual((await ask("ollama-ps", "other:1b", now)).cache, "expired", "model not loaded = expired even if just sent");
+  loaded = [{ id: "gemma:e4b:latest", expires_at: past }];
+  assert.strictEqual((await ask("ollama-ps", "gemma:e4b", now)).cache, "expired", "past expires_at = about to unload");
+  loaded = [{ id: "gemma:e4b:latest", expires_at: soon }];
+  assert.strictEqual((await ask("ollama-ps", "gemma:e4b", now)).cache, "live", ":latest matches the bare name");
+  // can't tell -> ttl answers, and says so
+  assert.deepStrictEqual(await ask("ollama-ps", "glm:cloud", now), { probe: "ttl", cache: "live" }, ":cloud models aren't local: ttl decides");
+  assert.deepStrictEqual(await checkCache({ probe: "ollama-ps", endpoint: { target: "http://127.0.0.1:1" }, upModel: "gemma:e4b", lastSent: now - 5000, ttlMs: 1000 }), { probe: "ttl", cache: "expired" }, "unreachable server falls back to ttl");
+  assert.strictEqual((await ask("no-such-probe", "x", now)).probe, "ttl", "unknown probe name falls back to ttl");
+
+  // lmstudio-state
+  loaded = [{ id: "lm-model" }];
+  assert.strictEqual((await ask("lmstudio-state", "lm-model", now)).cache, "live");
+  loaded = [];
+  assert.strictEqual((await ask("lmstudio-state", "lm-model", now)).cache, "expired", "not-loaded = expired");
+  assert.deepStrictEqual(await ask("lmstudio-state", "unknown-id", now), { probe: "ttl", cache: "live" }, "id not in the list: don't guess, ttl decides");
+
+  // through the router: probe chosen per endpoint and per rule; state keyed by where the request lands
+  const tmp = path.join(os.tmpdir(), `prefixrouter-probe-test-${process.pid}.json`);
+  process.env.PREFIXROUTER_CONFIG = tmp;
+  const { saveConfig } = await import("./lib/config.js");
+  saveConfig({
+    port: 0,
+    endpoints: { loc: { target: endpoint.target, shapes: ["anthropic"], cacheTtlMs: 1, cacheProbe: "ollama-ps" } },
+    rules: [
+      { match: "loc/*", endpoint: "loc", stripPrefix: true },
+      { match: "alias/gemma", endpoint: "loc", rewriteModel: "gemma:e4b" },
+      { match: "ttlonly/*", endpoint: "loc", stripPrefix: true, cacheProbe: "ttl" },
+    ],
+  });
+  const { startServer } = await import("./server.js");
+  const routerServer = startServer(0);
+  await new Promise((resolve) => routerServer.on("listening", resolve));
+  const port = routerServer.address().port;
+  const post = (p, body, headers) => new Promise((resolve, reject) => {
+    const r = http.request({ port, path: p, method: "POST", headers: { "content-type": "application/json", ...headers } }, (res) => {
+      const c = []; res.on("data", (d) => c.push(d)); res.on("end", () => resolve(JSON.parse(Buffer.concat(c).toString())));
+    });
+    r.on("error", reject); r.end(JSON.stringify(body));
+  });
+  const h = { "x-session-id": "probe-sess" };
+  loaded = [{ id: "gemma:e4b", expires_at: soon }];
+  await post("/v1/messages", { model: "loc/gemma:e4b", messages: [{ role: "user", content: "hi" }] }, h); // send by the direct name
+  await new Promise((r) => setTimeout(r, 20)); // past the endpoint's 1ms ttl: only the probe can say live
+  assert.deepStrictEqual(await post("/cache-status", { model: "alias/gemma" }, h), { model: "alias/gemma", cache: "live", probe: "ollama-ps" }, "alias and direct name share cache state, and the endpoint's probe ignores the ttl");
+  assert.strictEqual((await post("/cache-status", { model: "ttlonly/gemma:e4b" }, h)).probe, "ttl", "a rule's cacheProbe overrides the endpoint's");
+  loaded = []; // workload swap evicts the model
+  assert.strictEqual((await post("/cache-status", { model: "alias/gemma" }, h)).cache, "expired", "unloading flips live to expired");
+
+  routerServer.close();
+  local.close();
+  fs.unlinkSync(tmp);
+  resetCacheState();
+}
+
 // dated prices: provider_model join, open-ended / future / overlapping records, NULL -> 0
 {
   const { recordEvent, addPrice, priceLookup } = await import("./lib/db.js");

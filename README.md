@@ -226,6 +226,18 @@ jq -s -r 'sort_by(-.durationMs) | .[:10][] | "\(.durationMs)ms \(.endpoint) \(.m
 jq -r '.endpoint' logs/*.jsonl | sort | uniq -c | sort -rn
 ```
 
+### Cache status
+
+`POST /cache-status` with `{"model": "<model or a => chain>"}` and an `x-session-id` header returns `{"model", "cache": "live"|"expired", "probe"}` for the first model in the chain that isn't circuit-open, so an agent can decide whether to keep growing its context or truncate and rebuild. State is per (session, endpoint + upstream model): an alias and the direct model name that land on the same provider model share it. A session that never sent that model reads `expired`; state is in memory, so a router restart resets it.
+
+How "live" is decided is the `cacheProbe` setting, on a rule (wins) or an endpoint, default `ttl`:
+
+- `ttl` — last successful send was within the endpoint's `cacheTtlMs` (default 5 min). Right for hosted providers.
+- `ollama-ps` — for local Ollama, whose cache lives while the model stays loaded: live = this session sent the model **and** `GET /api/ps` still lists it with a future `expires_at` (its keep-alive unload time). No timer, so an idle hour doesn't invalidate it, while an eviction to load another model does. `:cloud` models aren't local and use `ttl`.
+- `lmstudio-state` — the same using LM Studio's `/api/v0/models` `state: "loaded"`.
+
+A probe that can't reach its server or recognize the model answers "unknown" and the response falls back to `ttl` (the `probe` field says which one answered). Neither local server exposes real cache contents, so "loaded" is a proxy: another session could have overwritten your slot. Ollama unloads idle models after ~5 minutes unless `OLLAMA_KEEP_ALIVE` (or the request's `keep_alive`) says otherwise; raise it if you want caches to outlive idle periods.
+
 ### Usage history and `stats`
 
 `request-stats` and `retry_failure` events are also written to `logs/usage.db` (SQLite, kept indefinitely — the JSONL files are just the 5-day debug trail). `prefixrouter stats [--days 7] [--by day,simple,endpoint]` (default grouping: friendly model name + provider; `model` is also accepted; the raw upstream model string(s) appear in a trailing `upstreamModel` column for reference) prints a Markdown table: requests/ok/fail/retries, uncached vs cached input, output, cache share, average cached/uncached tokens per request, avg/p50/p95 latency, p95 time-to-first-token, cost.
