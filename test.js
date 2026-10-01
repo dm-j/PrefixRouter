@@ -728,7 +728,8 @@ assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
   assert.ok(Math.abs(cell(out, day1, "costUsd")[0] - 30 / dim(day1)) < 1e-4, "a plan day's cost is exactly its fee share");
   assert.ok(Math.abs(cell(out, day1, "creditUsd")[0] - 5) < 1e-4, "credit stays the token-priced value");
   // plan starts 5 days ago: idle on days 5 and 4 ago and today (no events), $30/30 = $1 each
-  assert.match(out, /unused plan plan fee: \$3\.0000 over 3 idle days/, "idle days' fee is reported, not spread over busy days");
+  const idleFee = [5, 4, 0].reduce((s, ago) => s + 30 / dim(iso(ago)), 0).toFixed(4); // per-day share depends on that month's length
+  assert.ok(out.includes(`unused plan plan fee: $${idleFee} over 3 idle days`), "idle days' fee is reported, not spread over busy days");
 
   const b = burnReport({ days: 8 });
   assert.strictEqual(b.over, true, "3 days over budget = over");
@@ -738,6 +739,24 @@ assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
   addSubscription({ provider: "plan", from: iso(0), fee: 30, credit: 900 }); // bigger allowance from today; earlier plan ends yesterday
   assert.strictEqual(subscriptionLookup()("plan", iso(1)).credit, 90);
   assert.strictEqual(subscriptionLookup()("plan", iso(0)).credit, 900);
+}
+
+// peak window: Mon-Fri 12:00-18:00 UTC at peak_* rates, everything else off-peak (2030-01-01 is a Tuesday)
+{
+  const { addPrice, priceLookup } = await import("./lib/db.js");
+  const pm = addPrice({ provider: "peakprov", name: "peak-model", from: "2030-01-01", input: 0.15, cacheRead: 0.003, output: 0.6,
+    peak: { input: 0.3, cacheRead: 0.006, output: 1.2, days: "1-5", hours: "12-18" } }).providerModelId;
+  const at = priceLookup();
+  const off = { in: 0.15, cr: 0.003, cw: 0, out: 0.6 }, peak = { in: 0.3, cr: 0.006, cw: 0, out: 1.2 };
+  assert.deepStrictEqual(at(pm, "2030-01-01T11:59:59.999Z"), off, "just before the window");
+  assert.deepStrictEqual(at(pm, "2030-01-01T12:00:00.000Z"), peak, "window start is inclusive");
+  assert.deepStrictEqual(at(pm, "2030-01-01T17:59:59.999Z"), peak, "last millisecond of the window");
+  assert.deepStrictEqual(at(pm, "2030-01-01T18:00:00.000Z"), off, "window end is exclusive");
+  assert.deepStrictEqual(at(pm, "2030-01-04T13:00:00.000Z"), peak, "Friday is a peak day");
+  assert.deepStrictEqual(at(pm, "2030-01-05T13:00:00.000Z"), off, "Saturday is off-peak all day");
+  assert.deepStrictEqual(at(pm, "2030-01-06T13:00:00.000Z"), off, "Sunday (getUTCDay 0) is off-peak all day");
+  assert.deepStrictEqual(at(pm, "2030-01-07T12:30:00.000Z"), peak, "Monday is a peak day");
+  assert.deepStrictEqual(at(pm, "2030-01-01"), off, "a date-only lookup is never peak");
 }
 
 console.log("all tests passed");

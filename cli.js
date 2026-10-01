@@ -71,7 +71,7 @@ switch (cmd) {
 
   case "prices": {
     const rows = listPrices();
-    const cols = ["id", "provider", "providerModel", "model", "start", "end", "input", "cacheRead", "cacheWrite", "output"];
+    const cols = ["id", "provider", "providerModel", "model", "start", "end", "input", "cacheRead", "cacheWrite", "output", "peakInput", "peakCacheRead", "peakCacheWrite", "peakOutput", "peakDays", "peakHours"];
     const line = (c) => `| ${c.join(" | ")} |`;
     console.log([line(cols), line(cols.map(() => "---")), ...rows.map((r) => line(cols.map((c) => r[c] ?? "")))].join("\n"));
     break;
@@ -82,7 +82,9 @@ switch (cmd) {
     const num = (v) => (v === undefined || v === true ? undefined : Number(v));
     try {
       const r = addPrice({ provider: flags.provider, name: flags.name, model: flags.model, from: flags.from, to: flags.to,
-        input: num(flags.input), cacheRead: num(flags["cache-read"]), cacheWrite: num(flags["cache-write"]), output: num(flags.output) });
+        input: num(flags.input), cacheRead: num(flags["cache-read"]), cacheWrite: num(flags["cache-write"]), output: num(flags.output),
+        peak: { input: num(flags["peak-input"]), cacheRead: num(flags["peak-cache-read"]), cacheWrite: num(flags["peak-cache-write"]), output: num(flags["peak-output"]),
+          days: flags["peak-days"], hours: flags["peak-hours"] } });
       console.log(`price added for provider_model ${r.providerModelId}${r.closedOpenEnded ? ` (ended ${r.closedOpenEnded} open-ended record)` : ""}`);
     } catch (err) { console.error(err.message); process.exit(1); }
     break;
@@ -190,7 +192,8 @@ Usage:
   prefixrouter stats [--days 7] [--by day,simple,endpoint]   (Markdown table to stdout)
   prefixrouter burn [--days 14]   (daily plan-credit use vs monthly credit / 30; exits 1 when over budget)
   prefixrouter subscriptions   |   subscription add --provider P --from YYYY-MM-DD [--to D] --fee N --credit N
-  prefixrouter prices   |   price add--provider P --name UPSTREAM_MODEL --from YYYY-MM-DD [--to D] [--model FRIENDLY] --input N --cache-read N --cache-write N --output N
+  prefixrouter prices   |   price add --provider P --name UPSTREAM_MODEL --from YYYY-MM-DD [--to D] [--model FRIENDLY] --input N --cache-read N --cache-write N --output N
+      [--peak-input N --peak-cache-read N --peak-cache-write N --peak-output N --peak-days 1-5 --peak-hours 12-18]   (peak window in UTC, ISO weekdays, hours start-inclusive/end-exclusive)
   prefixrouter endpoint add --name <name> --target <url> --shapes <anthropic|openai|anthropic,openai> [--api-key-env NAME] [--api-key KEY]
   prefixrouter endpoint remove --name <name>
   prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]
