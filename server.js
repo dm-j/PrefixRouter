@@ -220,15 +220,19 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
 // ever throws before writing anything to `res` -- both `forward()` and the
 // openai-shape path below call fetchWithTimeout before touching `res`, so a
 // thrown error here always means "safe to retry or try the next model."
-async function deliverToEndpoint(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId) {
-  // Where this request's bytes go (system / tools / history / tagged sections ...), for `prefixrouter context`.
-  // Observability only: a failure here must never touch the request.
+// Where this request's bytes go (system / tools / history / tagged sections ...), for `prefixrouter context`.
+// Observability only: a failure here must never touch the request.
+function noteContext(req, rule, body, upModel, correlationId) {
   try {
     recordContext({
       ts: new Date().toISOString(), correlationId, sessionId: req.headers["x-session-id"], endpoint: rule.endpoint,
       model: upModel, requestedModel: body.model, simple: rule.simpleName, ...breakdownBody(body),
     });
   } catch (err) { console.error("context breakdown failed:", err.message); }
+}
+
+async function deliverToEndpoint(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId) {
+  noteContext(req, rule, body, upModel, correlationId);
   const shape = resolveShape(endpoint);
   if (!shape) throw new Error(`Endpoint "${rule.endpoint}" has no supported shape (accepts: ${endpoint.shapes.join(", ")})`);
   if (shape === "anthropic") return forward(req, res, "/v1/messages", body, rule, endpoint, upModel, correlationId, senderCorrelationId);
@@ -523,7 +527,12 @@ async function handleGeneric(req, res, config, correlationId, senderCorrelationI
     logRequest({ correlationId, "sender-correlation-id": senderCorrelationId, model: body.model, status: "routing_error", error });
     return sendError(res, rule ? 500 : 400, error, correlationId);
   }
-  return forward(req, res, req.url, body, rule, endpoint, upModel, correlationId, senderCorrelationId);
+  // Claude Code posts /v1/messages?beta=true, which is not "/v1/messages" exactly and so lands here: the same
+  // bookkeeping attemptDelivery does for the exact path (breakdown + cache send) has to happen here too, or
+  // /cache-status reads "expired" for all of that traffic. The query string is kept (forward gets req.url).
+  if (req.url.split("?")[0] === "/v1/messages") noteContext(req, rule, body, upModel, correlationId);
+  await forward(req, res, req.url, body, rule, endpoint, upModel, correlationId, senderCorrelationId);
+  if (sessionId) cacheState.recordSend(sessionId, cacheState.cacheKey(rule.endpoint, upModel));
 }
 
 // Every model this process has routed a request to since it started, plus

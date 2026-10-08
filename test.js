@@ -580,6 +580,17 @@ assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
   const otherSession = await jsonRequest(routerPort, "/cache-status", { model: "up/x" }, { "x-session-id": "sess2" });
   assert.strictEqual(otherSession.body.cache, "expired", "cache state doesn't leak across sessions");
 
+  // Claude Code posts /v1/messages?beta=true: not the exact route, so it takes the generic path -- which must
+  // still record the cache send and the context breakdown, or /cache-status reads "expired" for real traffic.
+  const beta = { "x-session-id": "sess-beta" };
+  await jsonRequest(routerPort, "/v1/messages?beta=true", { model: "up/x", system: "s", messages: [{ role: "user", content: "hi" }] }, beta);
+  assert.strictEqual((await jsonRequest(routerPort, "/cache-status", { model: "up/x" }, beta)).body.cache, "live", "?beta=true send is recorded");
+  const { contextRows } = await import("./lib/db.js");
+  const ctx = contextRows("2000-01-01", { session: "sess-beta" });
+  assert.strictEqual(ctx.length, 1, "?beta=true request gets a context breakdown row");
+  assert.strictEqual(ctx[0].requestedModel, "up/x");
+  assert.strictEqual(ctx[0].endpoint, "up");
+
   const noModel = await jsonRequest(routerPort, "/cache-status", { model: "nope/x" }, headers);
   assert.strictEqual(noModel.status, 503, "no available model in the chain is a distinct failure, not a silent expired");
 

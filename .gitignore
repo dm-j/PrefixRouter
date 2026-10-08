@@ -2,6 +2,10 @@ node_modules/
 .env
 .DS_Store
 .memsearch/
-/config.json
+/config.json*
 /prefixrouter.log
 /logs/
+# usage.db etc: created on first run by lib/db.js (CREATE TABLE IF NOT EXISTS), never committed
+*.db
+*.db-wal
+*.db-shm
