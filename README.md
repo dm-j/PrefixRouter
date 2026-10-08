@@ -238,6 +238,16 @@ How "live" is decided is the `cacheProbe` setting, on a rule (wins) or an endpoi
 
 A probe that can't reach its server or recognize the model answers "unknown" and the response falls back to `ttl` (the `probe` field says which one answered). Neither local server exposes real cache contents, so "loaded" is a proxy: another session could have overwritten your slot. Ollama unloads idle models after ~5 minutes unless `OLLAMA_KEEP_ALIVE` (or the request's `keep_alive`) says otherwise; raise it if you want caches to outlive idle periods.
 
+### Request context breakdown (`context`)
+
+Every delivery attempt records where its request bytes go -- `system`, `tools`, `user_text`, `assistant_text`, `thinking`, `tool_use`, `tool_result`, `image`/`document`, `other_blocks`, a `tag:<name>` bucket for each recognised XML section in user text (`briefing`, `recent-turns`, `context`, `message`, `task`, `webhook`, `system_response`, `system-reminder`; the list is `DEFAULT_TAGS` in `lib/breakdown.js`), and `structure` (JSON keys, quoting, everything left over) -- as a row in `usage.db`'s `request_context` table, with the `x-session-id`, the model string the caller asked for (`role/conversational-agent`), the provider (`endpoint`), the friendly model name (`simpleName`), the upstream model string and message count. Sizes are **units = ceil(bytes / 4)**: tokens aren't comparable across models, so this is one ballpark measure everywhere (each segment rounds up separately, so unit sums can exceed the total). Response token counts aren't copied: they are joined from `events` by `correlationId`.
+
+```bash
+prefixrouter context [--days 7] [--session ID] [--model NAME] [--requests N]   # --model matches requested, friendly, upstream or provider
+```
+
+Prints the segments ranked by size (units, share, average per request), a per-route calibration table (requested model -> provider -> friendly model -> upstream, with estimate units vs. the provider's real prompt tokens, so `tokens/unit` shows how far the ballpark is off for each model), and with `--requests N` the last N requests one per row. Breakdown failures never affect the request itself.
+
 ### Usage history and `stats`
 
 `request-stats` and `retry_failure` events are also written to `logs/usage.db` (SQLite, kept indefinitely — the JSONL files are just the 5-day debug trail). `prefixrouter stats [--days 7] [--by day,simple,endpoint]` (default grouping: friendly model name + provider; `model` is also accepted; the raw upstream model string(s) appear in a trailing `upstreamModel` column for reference) prints a Markdown table: requests/ok/fail/retries, uncached vs cached input, output, cache share, average cached/uncached tokens per request, avg/p50/p95 latency, p95 time-to-first-token, cost.
@@ -296,6 +306,7 @@ server.js         HTTP server: routes, translates, forwards
 lib/match.js      Rule matching, endpoint/shape resolution, model rewriting
 lib/translate.js  Anthropic <-> OpenAI request/response/stream translation
 lib/config.js     Load/save config.json, auto-provision from config.default.json
+lib/breakdown.js  Request body -> size segments (system/tools/history/tagged sections), `prefixrouter context`
 lib/log.js        JSONL request logging, day-rotated, 5-day retention (see Logging above)
 config.default.json  Tracked template (ships with anthropic/openai/ollama/lmstudio)
 config.json       Your local config (gitignored, may hold credentials)

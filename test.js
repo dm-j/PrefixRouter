@@ -759,4 +759,32 @@ assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
   assert.deepStrictEqual(at(pm, "2030-01-01"), off, "a date-only lookup is never peak");
 }
 
+// request context breakdown (lib/breakdown.js): segments by kind, XML-tagged sections, ceil(bytes/4) units
+{
+  const { breakdownBody } = await import("./lib/breakdown.js");
+  const body = {
+    model: "m",
+    system: [{ type: "text", text: "S".repeat(40) }],
+    tools: [{ name: "t", description: "d".repeat(30), input_schema: { type: "object" } }],
+    messages: [
+      { role: "user", content: [{ type: "text", text: `<briefing>${"b".repeat(20)}</briefing><recent-turns>r</recent-turns>hello <context timezone="UTC" />` }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "t".repeat(8) }, { type: "text", text: "a".repeat(9) }, { type: "tool_use", id: "1", name: "run", input: { x: 1 } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "1", content: [{ type: "text", text: "R".repeat(100) }] }, { type: "image", source: { type: "base64", data: "I".repeat(12) } }] },
+    ],
+  };
+  const r = breakdownBody(body);
+  assert.strictEqual(r.messageCount, 3);
+  assert.strictEqual(r.segments.system, 10, "40 bytes -> 10 units");
+  assert.strictEqual(r.segments["tag:briefing"], Math.ceil(("<briefing>".length + 20 + "</briefing>".length) / 4));
+  assert.ok(r.segments["tag:recent-turns"] > 0 && r.segments["tag:context"] > 0, "tagged sections get their own buckets, self-closing included");
+  assert.strictEqual(r.segments.user_text, Math.ceil("hello ".length / 4), "text outside tags is plain user_text");
+  assert.strictEqual(r.segments.thinking, 2);
+  assert.strictEqual(r.segments.assistant_text, 3, "9 bytes rounds up to 3");
+  assert.strictEqual(r.segments.tool_result, 25);
+  assert.strictEqual(r.segments.image, 3);
+  assert.ok(r.segments.tools > 0 && r.segments.tool_use > 0 && r.segments.structure > 0);
+  assert.strictEqual(r.totalUnits, Math.ceil(Buffer.byteLength(JSON.stringify(body)) / 4));
+  assert.deepStrictEqual(breakdownBody({ model: "m", messages: [{ role: "user", content: "plain" }], system: "sys" }).segments.system, 1, "string system + string content accepted");
+}
+
 console.log("all tests passed");

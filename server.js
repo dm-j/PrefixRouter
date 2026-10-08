@@ -9,6 +9,8 @@ import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./
 import { getProviderTransform } from "./lib/providers/index.js";
 import { logRequest, hostOnly, LEVEL, readTodayEvents } from "./lib/log.js";
 import { extractUsage } from "./lib/usage.js";
+import { breakdownBody } from "./lib/breakdown.js";
+import { recordContext } from "./lib/db.js";
 import { extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
 import * as health from "./lib/health.js";
 import * as cacheState from "./lib/cacheState.js";
@@ -219,6 +221,14 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
 // openai-shape path below call fetchWithTimeout before touching `res`, so a
 // thrown error here always means "safe to retry or try the next model."
 async function deliverToEndpoint(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId) {
+  // Where this request's bytes go (system / tools / history / tagged sections ...), for `prefixrouter context`.
+  // Observability only: a failure here must never touch the request.
+  try {
+    recordContext({
+      ts: new Date().toISOString(), correlationId, sessionId: req.headers["x-session-id"], endpoint: rule.endpoint,
+      model: upModel, requestedModel: body.model, simple: rule.simpleName, ...breakdownBody(body),
+    });
+  } catch (err) { console.error("context breakdown failed:", err.message); }
   const shape = resolveShape(endpoint);
   if (!shape) throw new Error(`Endpoint "${rule.endpoint}" has no supported shape (accepts: ${endpoint.shapes.join(", ")})`);
   if (shape === "anthropic") return forward(req, res, "/v1/messages", body, rule, endpoint, upModel, correlationId, senderCorrelationId);

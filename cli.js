@@ -43,6 +43,12 @@ switch (cmd) {
     break;
   }
 
+  case "context": {
+    const { contextReport } = await import("./lib/contextReport.js");
+    console.log(contextReport({ days: Number(flags.days) || 7, session: flags.session, model: flags.model, requests: Number(flags.requests) || 0 }));
+    break;
+  }
+
   case "burn": {
     const { burnReport } = await import("./lib/stats.js");
     const r = burnReport({ days: Number(flags.days) || 14 });
