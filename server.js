@@ -7,7 +7,7 @@ import { loadConfig } from "./lib/config.js";
 import { resolveRoute, resolveEndpoint, resolveShape, parseChain } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 import { getProviderTransform } from "./lib/providers/index.js";
-import { logRequest, hostOnly, LEVEL, readTodayEvents } from "./lib/log.js";
+import { logRequest, hostOnly, LEVEL, readTodayEvents, LOG_DIR } from "./lib/log.js";
 import { extractUsage } from "./lib/usage.js";
 import { breakdownBody } from "./lib/breakdown.js";
 import { recordContext } from "./lib/db.js";
@@ -229,6 +229,17 @@ function noteContext(req, rule, body, upModel, correlationId) {
       model: upModel, requestedModel: body.model, simple: rule.simpleName, ...breakdownBody(body),
     });
   } catch (err) { console.error("context breakdown failed:", err.message); }
+  // Opt-in (config.json "dumpLastBody": true): keep the newest full request body per agent (x-agent-group,
+  // else x-session-id), to read what the segments in `prefixrouter context` actually are. Bodies hold
+  // conversation content -- logs/ is gitignored.
+  try {
+    const key = req.headers["x-agent-group"] || req.headers["x-session-id"];
+    if (key && loadConfig().dumpLastBody) {
+      const dir = path.join(LOG_DIR, "last-body");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `${String(key).replace(/[^\w.-]/g, "_")}.json`), JSON.stringify(body, null, 2));
+    }
+  } catch (err) { console.error("last-body dump failed:", err.message); }
 }
 
 async function deliverToEndpoint(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId) {
