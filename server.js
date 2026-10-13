@@ -155,6 +155,7 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
   res.writeHead(upstream.status, { "content-type": contentType });
   let ttftMs = null;
   let usage = null;
+  let errBody; // first bytes of a non-2xx body, so a bare 502/404 can be told apart after the fact
   if (upstream.body) {
     if (contentType.includes("application/json")) {
       // Buffer (rather than stream chunk-by-chunk) so we can parse the body
@@ -167,6 +168,7 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
       }
       const buf = Buffer.concat(chunks);
       res.write(buf);
+      if (upstream.status >= 400) errBody = buf.toString("utf8").slice(0, 300);
       try {
         usage = extractUsage(upModel, JSON.parse(buf.toString("utf8")));
       } catch {
@@ -181,6 +183,7 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
         if (ttftMs === null) ttftMs = Date.now() - start;
         res.write(chunk);
         buf2 += Buffer.from(chunk).toString("utf8");
+        if (upstream.status >= 400 && errBody === undefined) errBody = buf2.slice(0, 300);
         let idx;
         while ((idx = buf2.indexOf("\n\n")) !== -1) {
           const frame = buf2.slice(0, idx);
@@ -199,6 +202,9 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
     }
   }
   res.end();
+  if (errBody !== undefined) {
+    logRequest({ ...logBase, logtype: "upstream_error", level: LEVEL.WARN, status: upstream.status, body: errBody });
+  }
   // The actual end-to-end number ("how long did the caller wait") plus
   // time-to-first-byte-of-body -- distinct from ttfbMs above (headers) and
   // from the model's own self-reported ttft_ms (which measures generation
