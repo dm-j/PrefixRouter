@@ -235,6 +235,16 @@ assert.strictEqual((frag1.match(/content_block_start/g) || []).length, 0); // bl
 assert.ok(frag1.includes('"partial_json":"{\\"city\\":"'));
 assert.ok(frag2.includes('"partial_json":"\\"Paris\\"}"'));
 
+// parallel tool calls that all arrive at index 0 with distinct ids (Ollama + MiniMax) must stay separate blocks
+const t3 = createStreamTranslator("ollama/x", "msg_3");
+const par = [
+  t3.next({ choices: [{ delta: { tool_calls: [{ index: 0, id: "a", function: { name: "f", arguments: '{"x":1}' } }] } }] }),
+  t3.next({ choices: [{ delta: { tool_calls: [{ index: 0, id: "b", function: { name: "g", arguments: '{"y":2}' } }] } }] }),
+  t3.finish(),
+].flat().join("");
+assert.strictEqual((par.match(/"type":"tool_use"/g) || []).length, 2);
+assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
+
 // config.js: round trip load/save via PREFIXROUTER_CONFIG override
 {
   const tmp = path.join(os.tmpdir(), `prefixrouter-test-${process.pid}.json`);
