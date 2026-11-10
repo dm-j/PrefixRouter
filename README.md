@@ -232,7 +232,7 @@ jq -r '.endpoint' logs/*.jsonl | sort | uniq -c | sort -rn
 
 How "live" is decided is the `cacheProbe` setting, on a rule (wins) or an endpoint, default `ttl`:
 
-- `ttl` — last successful send was within the endpoint's `cacheTtlMs` (default 5 min). Right for hosted providers.
+- `ttl` — last successful send was within the `cacheTtlMs` (a rule's wins over the endpoint's; default 5 min). Right for hosted providers. Set it per rule when models behind one endpoint cache for different lengths: measured on Ollama cloud, Gemma 4 keeps its cache about 3 minutes while DeepSeek keeps it far longer.
 - `ollama-ps` — for local Ollama, whose cache lives while the model stays loaded: live = this session sent the model **and** `GET /api/ps` still lists it with a future `expires_at` (its keep-alive unload time). No timer, so an idle hour doesn't invalidate it, while an eviction to load another model does. `:cloud` models aren't local and use `ttl`.
 - `lmstudio-state` — the same using LM Studio's `/api/v0/models` `state: "loaded"`.
 

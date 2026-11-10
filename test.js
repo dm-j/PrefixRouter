@@ -664,6 +664,7 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
       { match: "loc/*", endpoint: "loc", stripPrefix: true },
       { match: "alias/gemma", endpoint: "loc", rewriteModel: "gemma:e4b" },
       { match: "ttlonly/*", endpoint: "loc", stripPrefix: true, cacheProbe: "ttl" },
+      { match: "longttl/*", endpoint: "loc", stripPrefix: true, cacheProbe: "ttl", cacheTtlMs: 60000 },
     ],
   });
   const { startServer } = await import("./server.js");
@@ -682,6 +683,10 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   await new Promise((r) => setTimeout(r, 20)); // past the endpoint's 1ms ttl: only the probe can say live
   assert.deepStrictEqual(await post("/cache-status", { model: "alias/gemma" }, h), { model: "alias/gemma", cache: "live", probe: "ollama-ps" }, "alias and direct name share cache state, and the endpoint's probe ignores the ttl");
   assert.strictEqual((await post("/cache-status", { model: "ttlonly/gemma:e4b" }, h)).probe, "ttl", "a rule's cacheProbe overrides the endpoint's");
+  await post("/v1/messages", { model: "longttl/gemma:e4b", messages: [{ role: "user", content: "hi" }] }, h);
+  await new Promise((r) => setTimeout(r, 20)); // past the endpoint's 1ms ttl, inside the rule's 60s one
+  assert.strictEqual((await post("/cache-status", { model: "longttl/gemma:e4b" }, h)).cache, "live", "a rule's cacheTtlMs overrides the endpoint's");
+  assert.strictEqual((await post("/cache-status", { model: "ttlonly/gemma:e4b" }, h)).cache, "expired", "without a rule ttl the endpoint's applies");
   loaded = []; // workload swap evicts the model
   assert.strictEqual((await post("/cache-status", { model: "alias/gemma" }, h)).cache, "expired", "unloading flips live to expired");
 
@@ -692,6 +697,7 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
 }
 
 // dated prices: provider_model join, open-ended / future / overlapping records, NULL -> 0
+
 {
   const { recordEvent, addPrice, priceLookup } = await import("./lib/db.js");
   const ev = (day, endpoint, model, simpleName) => recordEvent({ "timestamp-utc": `${day}T00:00:00.000Z`, logtype: "request-stats", correlationId: day + model, endpoint, upstreamModel: model, simpleName, tokens: { inputTokens: 1 } });

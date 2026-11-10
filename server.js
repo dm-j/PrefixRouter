@@ -584,7 +584,7 @@ async function handleCacheStatus(req, res, config, correlationId, sessionId) {
       endpoint,
       upModel,
       lastSent: cacheState.lastSent(sessionId, cacheState.cacheKey(rule.endpoint, upModel)),
-      ttlMs: endpoint.cacheTtlMs ?? cacheState.DEFAULT_TTL_MS,
+      ttlMs: rule.cacheTtlMs ?? endpoint.cacheTtlMs ?? cacheState.DEFAULT_TTL_MS,
     });
     res.writeHead(200, { "content-type": "application/json" });
     return res.end(JSON.stringify({ model, cache, probe }));
