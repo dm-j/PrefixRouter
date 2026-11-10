@@ -698,6 +698,18 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
 
 // dated prices: provider_model join, open-ended / future / overlapping records, NULL -> 0
 
+// x-agent-group lands on both usage.db tables (events + request_context)
+{
+  const { recordEvent, recordContext } = await import("./lib/db.js");
+  const { DatabaseSync } = await import("node:sqlite");
+  recordEvent({ "timestamp-utc": "2026-01-01T00:00:00.000Z", logtype: "request-stats", correlationId: "ag1", endpoint: "x", upstreamModel: "m", agentGroup: "dispatcher", tokens: { inputTokens: 1 } });
+  recordContext({ ts: "2026-01-01T00:00:00.000Z", correlationId: "ag1", agentGroup: "dispatcher", endpoint: "x", model: "m", messageCount: 1, totalBytes: 1, totalUnits: 1, segments: {} });
+  const d = new DatabaseSync(path.join(process.env.PREFIXROUTER_LOG_DIR, "usage.db"));
+  assert.strictEqual(d.prepare("SELECT agentGroup g FROM events WHERE correlationId='ag1'").get().g, "dispatcher");
+  assert.strictEqual(d.prepare("SELECT agentGroup g FROM request_context WHERE correlationId='ag1'").get().g, "dispatcher");
+  d.close();
+}
+
 {
   const { recordEvent, addPrice, priceLookup } = await import("./lib/db.js");
   const ev = (day, endpoint, model, simpleName) => recordEvent({ "timestamp-utc": `${day}T00:00:00.000Z`, logtype: "request-stats", correlationId: day + model, endpoint, upstreamModel: model, simpleName, tokens: { inputTokens: 1 } });

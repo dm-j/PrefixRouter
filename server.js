@@ -124,6 +124,7 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
     upstreamModel: upModel,
     endpoint: rule.endpoint,
     simpleName: rule.simpleName,
+    agentGroup: req.headers["x-agent-group"],
     target: hostOnly(endpoint.target),
     requestBytes: Buffer.byteLength(outBodyStr),
   };
@@ -231,7 +232,7 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
 function noteContext(req, rule, body, upModel, correlationId) {
   try {
     recordContext({
-      ts: new Date().toISOString(), correlationId, sessionId: req.headers["x-session-id"], endpoint: rule.endpoint,
+      ts: new Date().toISOString(), correlationId, sessionId: req.headers["x-session-id"], agentGroup: req.headers["x-agent-group"], endpoint: rule.endpoint,
       model: upModel, requestedModel: body.model, simple: rule.simpleName, ...breakdownBody(body),
     });
   } catch (err) { console.error("context breakdown failed:", err.message); }
@@ -278,6 +279,7 @@ async function deliverOpenAI(req, res, rule, endpoint, body, upModel, correlatio
     upstreamModel: upModel,
     endpoint: rule.endpoint,
     simpleName: rule.simpleName,
+    agentGroup: req.headers["x-agent-group"],
     target: hostOnly(endpoint.target),
     requestBytes: Buffer.byteLength(oaBodyStr),
   };
@@ -388,7 +390,7 @@ function msgPreview(message) {
 
 async function attemptDelivery(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId, sessionId) {
   const model = body.model;
-  const logBase = { correlationId, "sender-correlation-id": senderCorrelationId, model, upstreamModel: upModel, endpoint: rule.endpoint, simpleName: rule.simpleName };
+  const logBase = { correlationId, "sender-correlation-id": senderCorrelationId, model, upstreamModel: upModel, endpoint: rule.endpoint, simpleName: rule.simpleName, agentGroup: req.headers["x-agent-group"] };
   let lastErr;
   for (let attempt = 0; attempt <= health.RETRY_ATTEMPTS; attempt++) {
     try {
