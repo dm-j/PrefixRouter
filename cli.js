@@ -10,7 +10,7 @@ try {
   // no .env file -- fine, everything has a built-in default
 }
 
-const { loadConfig, saveConfig, CONFIG_PATH } = await import("./lib/config.js");
+const { loadConfig, saveConfig, CONFIG_PATH, resolveBindHost } = await import("./lib/config.js");
 const { startServer } = await import("./server.js");
 const { statsTable } = await import("./lib/stats.js");
 const { addPrice, listPrices, addSubscription, listSubscriptions } = await import("./lib/db.js");
@@ -34,7 +34,7 @@ const flags = parseFlags(isEndpointCmd ? rest : [sub, ...rest]);
 switch (cmd) {
   case "serve": {
     const config = loadConfig();
-    startServer(Number(flags.port) || config.port || 8787);
+    startServer(Number(flags.port) || config.port || 8787, resolveBindHost({ flag: flags.host, config }));
     break;
   }
 
@@ -193,7 +193,7 @@ switch (cmd) {
     console.log(`PrefixRouter - Anthropic-compatible inference router
 
 Usage:
-  prefixrouter serve [--port 8787]
+  prefixrouter serve [--port 8787] [--host <address>]   (host: default all interfaces; also PREFIXROUTER_HOST or config "host")
   prefixrouter list
   prefixrouter stats [--days 7] [--by day,simple,endpoint]   (Markdown table to stdout)
   prefixrouter burn [--days 14]   (daily plan-credit use vs monthly credit / 30; exits 1 when over budget)

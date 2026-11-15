@@ -165,13 +165,15 @@ Callers always just set `"model": "role/writer"`; which pair of rules fires (and
 ## CLI
 
 ```
-prefixrouter serve [--port 8787]
+prefixrouter serve [--port 8787] [--host <address>]
 prefixrouter list
 prefixrouter endpoint add --name <name> --target <url> --shapes <anthropic|openai|anthropic,openai> [--api-key-env NAME] [--api-key KEY]
 prefixrouter endpoint remove --name <name>
 prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]
 prefixrouter remove --match <pattern>
 ```
+
+`serve` listens on all interfaces unless told otherwise, so that containers and other machines can reach it. To restrict it, give `--host 127.0.0.1` (or a specific interface address), set `PREFIXROUTER_HOST`, or put `"host": "127.0.0.1"` in `config.json`. Precedence is flag, then environment, then config.
 
 New rules are appended (lowest priority); reorder by editing `config.json`'s `rules` array directly.
 

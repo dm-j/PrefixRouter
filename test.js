@@ -7,6 +7,7 @@ import { findRule, upstreamModel, resolveRoute, resolveEndpoint, resolveShape, p
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 import { isMimeSupported, extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
 import { isAvailable, recordFailure, recordSuccess, resetHealth } from "./lib/health.js";
+import { resolveBindHost } from "./lib/config.js";
 
 // keep test traffic out of the real logs/ + usage.db (LOG_DIR is read when lib/log.js loads;
 // server.js, which pulls it in, is only imported dynamically below, after this line)
@@ -824,6 +825,25 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   assert.ok(r.segments.tools > 0 && r.segments.tool_use > 0 && r.segments.structure > 0);
   assert.strictEqual(r.totalUnits, Math.ceil(Buffer.byteLength(JSON.stringify(body)) / 4));
   assert.deepStrictEqual(breakdownBody({ model: "m", messages: [{ role: "user", content: "plain" }], system: "sys" }).segments.system, 1, "string system + string content accepted");
+}
+
+// bind address: --host flag > PREFIXROUTER_HOST > config.host > unset (all interfaces, as before)
+{
+  assert.strictEqual(resolveBindHost({ env: {}, config: {} }), undefined, "unset keeps the historical all-interfaces default");
+  assert.strictEqual(resolveBindHost({ env: {}, config: { host: "127.0.0.1" } }), "127.0.0.1");
+  assert.strictEqual(resolveBindHost({ env: { PREFIXROUTER_HOST: "10.0.0.5" }, config: { host: "127.0.0.1" } }), "10.0.0.5", "env beats config");
+  assert.strictEqual(resolveBindHost({ flag: "::1", env: { PREFIXROUTER_HOST: "10.0.0.5" }, config: {} }), "::1", "flag beats env");
+  assert.strictEqual(resolveBindHost({ flag: "  ", env: { PREFIXROUTER_HOST: "" }, config: { host: " " } }), undefined, "blank values are ignored");
+
+  const { startServer } = await import("./server.js");
+  const bound = startServer(0, "127.0.0.1");
+  await new Promise((resolve) => bound.on("listening", resolve));
+  assert.strictEqual(bound.address().address, "127.0.0.1", "server binds only to the requested address");
+  const status = await new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port: bound.address().port, path: "/status" }, (res) => { res.resume(); resolve(res.statusCode); }).on("error", reject);
+  });
+  assert.strictEqual(status, 200, "reachable on the bound address");
+  bound.close();
 }
 
 console.log("all tests passed");

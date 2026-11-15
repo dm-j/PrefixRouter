@@ -11,11 +11,11 @@ service user (`hive-host`), behind a host OneCLI that holds the operator's
 provider keys (via `HTTPS_PROXY`). Tenant deployments reach it through their
 own egress gateway. See `hive-infra/docs/host-services.md`.
 
-## Planned changes (none made yet)
+## Changes
 
 | # | Change | Why |
 |---|---|---|
-| 1 | Configurable bind address (default loopback) | It currently listens on all interfaces |
+| 1 | Configurable bind address (`--host`, `PREFIXROUTER_HOST`, config `host`); default unchanged (all interfaces) so `main` behaviour is kept and existing container setups still work. Hive sets it explicitly | It listened on all interfaces with no way to restrict it. **Done** |
 | 2 | Verified caller identity (deployment authentication) | Attribution headers like `x-agent-group` are caller-supplied and forgeable; v0.5 section 10.2 |
 | 3 | Sealed, append-only ledger segments with stable event IDs | Logs are rotated away after 5 days; v0.5 section 11.3 |
 | 4 | systemd unit and Linux install notes | Only a macOS launchd installer exists |

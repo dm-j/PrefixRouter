@@ -616,7 +616,7 @@ function handleAliases(res, config) {
   res.end(JSON.stringify({ aliases }, null, 2));
 }
 
-export function startServer(port) {
+export function startServer(port, host) {
   const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && (req.url === "/readme" || req.url === "/")) {
       return handleReadme(res, loadConfig());
@@ -655,6 +655,11 @@ export function startServer(port) {
     res.writeHead(404);
     res.end();
   });
-  server.listen(port, () => console.log(`PrefixRouter listening on http://localhost:${port}`));
+  const onListening = () => {
+    const a = server.address();
+    console.log(`PrefixRouter listening on http://${a.family === "IPv6" ? `[${a.address}]` : a.address}:${a.port}`);
+  };
+  if (host) server.listen(port, host, onListening);
+  else server.listen(port, onListening);
   return server;
 }
