@@ -304,8 +304,10 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   assert.strictEqual(c.endpoints.ollama.timeoutMs, 5000, "user overrides one field");
   assert.strictEqual(c.endpoints.ollama.target, "https://ollama.com", "and keeps the rest of the host endpoint");
 
-  // a layer cannot set platform keys; the bad layer is skipped and the good one kept
-  write(userFile, { port: 1, auth: { mode: "off" }, rules: [] });
+  // a layer cannot set platform keys; a layer that never validated is skipped
+  const user2File = path.join(dir, "user2.json");
+  write(primaryFile, { port: 9, layers: [hostFile, user2File], endpoints: {}, rules: [] });
+  write(user2File, { port: 1, auth: { mode: "off" }, rules: [] });
   console.error = () => {};
   c = loadConfig();
   console.error = quiet;
@@ -315,6 +317,7 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   let r = checkConfig();
   assert.ok(r.errors.some((e) => e.includes('"port" is not allowed')), "check names the forbidden key");
   assert.ok(r.errors.some((e) => e.includes('"auth" is not allowed')));
+  write(primaryFile, { port: 9, layers: [hostFile, userFile], endpoints: {}, rules: [] });
 
   // a good layer that later breaks keeps its last good content
   write(userFile, { rules: [{ match: "x/*", endpoint: "ollama" }] });
