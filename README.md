@@ -266,6 +266,10 @@ Prints the segments ranked by size (units, share, average per request), a per-ro
 
 Outbound `fetch()` calls honor `HTTPS_PROXY`/`NO_PROXY` via Node's native `--use-env-proxy` flag — no proxy-agent dependency. The bundled `./prefixrouter` script and `npm run serve` both set `HTTPS_PROXY` to a local auth-injecting proxy (e.g. OneCLI) by default; override the env var to point elsewhere, or unset it to fetch directly.
 
+## Debugging: dumping the last request
+
+By default nothing is dumped. To inspect the last outgoing OpenAI-shaped request body while debugging, set `PREFIXROUTER_DEBUG_LAST_REQUEST=<file>`. It is written with mode 0600 and overwritten on every request. It contains the full prompt, so use a private location and turn it off afterwards. (Older versions wrote it unconditionally to a fixed file under `/tmp`.)
+
 ## Testing
 
 ```bash

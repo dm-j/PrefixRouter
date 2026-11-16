@@ -846,4 +846,53 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   bound.close();
 }
 
+// debug dump of the last outgoing request: off by default, private when enabled.
+// (It used to be written unconditionally to a fixed world-readable file in /tmp.)
+{
+  const legacy = "/tmp/prefixrouter-last-request.json";
+  const before = fs.existsSync(legacy) ? fs.statSync(legacy).mtimeMs : null;
+  const upstream = await new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "x", choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: {} }));
+      });
+    });
+    server.listen(0, () => resolve(server));
+  });
+  const tmpCfg = path.join(os.tmpdir(), `prefixrouter-dump-test-${process.pid}.json`);
+  process.env.PREFIXROUTER_CONFIG = tmpCfg;
+  const { saveConfig } = await import("./lib/config.js");
+  saveConfig({
+    port: 0,
+    endpoints: { oa: { target: `http://localhost:${upstream.address().port}`, shapes: ["openai"] } },
+    rules: [{ match: "oa/*", endpoint: "oa", stripPrefix: true }],
+  });
+  const { startServer } = await import("./server.js");
+  const srv = startServer(0, "127.0.0.1");
+  await new Promise((resolve) => srv.on("listening", resolve));
+  const post = () => new Promise((resolve, reject) => {
+    const r = http.request({ host: "127.0.0.1", port: srv.address().port, path: "/v1/messages", method: "POST", headers: { "content-type": "application/json" } },
+      (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); });
+    r.on("error", reject);
+    r.end(JSON.stringify({ model: "oa/m", messages: [{ role: "user", content: "secret prompt" }] }));
+  });
+
+  delete process.env.PREFIXROUTER_DEBUG_LAST_REQUEST;
+  assert.strictEqual(await post(), 200);
+  const after = fs.existsSync(legacy) ? fs.statSync(legacy).mtimeMs : null;
+  assert.strictEqual(after, before, "no request dump is written unless explicitly enabled");
+
+  const dump = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "prefixrouter-dump-")), "last.json");
+  process.env.PREFIXROUTER_DEBUG_LAST_REQUEST = dump;
+  assert.strictEqual(await post(), 200);
+  assert.ok(fs.readFileSync(dump, "utf8").includes("secret prompt"), "enabled dump holds the outgoing request");
+  assert.strictEqual(fs.statSync(dump).mode & 0o777, 0o600, "enabled dump is private to its owner");
+  delete process.env.PREFIXROUTER_DEBUG_LAST_REQUEST;
+  srv.close();
+  upstream.close();
+  fs.unlinkSync(tmpCfg);
+}
+
 console.log("all tests passed");

@@ -266,9 +266,15 @@ async function deliverOpenAI(req, res, rule, endpoint, body, upModel, correlatio
   // backend (same target as `lmstudio/*`) be addressed as a distinct model
   // prefix with different generation behavior, no separate endpoint needed.
   if (rule.extraBody) Object.assign(oaBody, rule.extraBody);
-  // ponytail: single-turn debug dump, overwritten every request -- not a log,
-  // just a way to inspect the last outgoing request body when debugging.
-  fs.writeFileSync("/tmp/prefixrouter-last-request.json", JSON.stringify(oaBody, null, 2));
+  // Debug aid, OFF by default: PREFIXROUTER_DEBUG_LAST_REQUEST=<file> writes the last
+  // outgoing OpenAI-shaped request body (prompts included) to that file, mode 0600,
+  // overwritten every request. It used to be written unconditionally to a fixed,
+  // world-readable path in /tmp, which leaks conversations on a shared host.
+  const debugDump = process.env.PREFIXROUTER_DEBUG_LAST_REQUEST;
+  if (debugDump) {
+    fs.writeFileSync(debugDump, JSON.stringify(oaBody, null, 2), { mode: 0o600 });
+    fs.chmodSync(debugDump, 0o600);
+  }
   const headers = { "content-type": "application/json" };
   if (apiKey) headers["authorization"] = `Bearer ${apiKey}`;
   const oaBodyStr = JSON.stringify(oaBody);
