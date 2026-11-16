@@ -268,6 +268,106 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   fs.unlinkSync(tmp);
 }
 
+// Config layers: a shared host file and a user file extend the primary config.
+{
+  const { loadConfig, checkConfig } = await import("./lib/config.js");
+  const { execFileSync } = await import("node:child_process");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prefixrouter-layers-"));
+  const primaryFile = path.join(dir, "platform.json");
+  const hostFile = path.join(dir, "host.json");
+  const userFile = path.join(dir, "user.json");
+  const write = (f, o) => fs.writeFileSync(f, typeof o === "string" ? o : JSON.stringify(o));
+  const quiet = console.error; // layer errors are reported to stderr; keep the test output clean
+  process.env.PREFIXROUTER_CONFIG = primaryFile;
+  write(primaryFile, { port: 9, layers: [hostFile, userFile], endpoints: {}, rules: [] });
+  write(hostFile, {
+    endpoints: { ollama: { target: "https://ollama.com", shapes: ["openai"], timeoutMs: 90000 }, openai: { target: "https://api.openai.com", shapes: ["openai"] } },
+    rules: [
+      { match: "role/cheap-worker", endpoint: "ollama", rewriteModel: "gemma4:cloud" },
+      { match: "ollama/*", endpoint: "ollama", stripPrefix: true },
+    ],
+  });
+
+  // a missing user file is fine and the host file applies
+  let c = loadConfig();
+  assert.strictEqual(c.port, 9);
+  assert.strictEqual(resolveRoute(c.rules, "role/cheap-worker").model, "gemma4:cloud");
+
+  // user rules are evaluated first; endpoints merge field by field
+  write(userFile, {
+    endpoints: { ollama: { timeoutMs: 5000 } },
+    rules: [{ match: "role/cheap-worker", endpoint: "openai", rewriteModel: "gpt-x" }],
+  });
+  c = loadConfig();
+  assert.strictEqual(resolveRoute(c.rules, "role/cheap-worker").model, "gpt-x", "user rule wins");
+  assert.strictEqual(resolveRoute(c.rules, "ollama/llama3").model, "llama3", "host rule still applies where the user has none");
+  assert.strictEqual(c.endpoints.ollama.timeoutMs, 5000, "user overrides one field");
+  assert.strictEqual(c.endpoints.ollama.target, "https://ollama.com", "and keeps the rest of the host endpoint");
+
+  // a layer cannot set platform keys; the bad layer is skipped and the good one kept
+  write(userFile, { port: 1, auth: { mode: "off" }, rules: [] });
+  console.error = () => {};
+  c = loadConfig();
+  console.error = quiet;
+  assert.strictEqual(c.port, 9, "layer cannot change the port");
+  assert.strictEqual(c.auth, undefined, "layer cannot change auth");
+  assert.strictEqual(resolveRoute(c.rules, "role/cheap-worker").model, "gemma4:cloud", "a layer that never validated is skipped");
+  let r = checkConfig();
+  assert.ok(r.errors.some((e) => e.includes('"port" is not allowed')), "check names the forbidden key");
+  assert.ok(r.errors.some((e) => e.includes('"auth" is not allowed')));
+
+  // a good layer that later breaks keeps its last good content
+  write(userFile, { rules: [{ match: "x/*", endpoint: "ollama" }] });
+  loadConfig();
+  write(userFile, "{ not json");
+  console.error = () => {};
+  c = loadConfig();
+  console.error = quiet;
+  assert.ok(c.rules.some((x) => x.match === "x/*"), "last good content used while the file is broken");
+  assert.ok(checkConfig().errors.length > 0, "but check still reports the break");
+
+  // literal keys are refused in a shared layer, allowed in the last (user) layer
+  write(hostFile, { endpoints: { bad: { target: "https://x.example", shapes: ["openai"], apiKey: "sk-secret" } }, rules: [] });
+  write(userFile, { endpoints: { mine: { target: "https://y.example", shapes: ["openai"], apiKey: "sk-mine" } }, rules: [] });
+  r = checkConfig();
+  assert.ok(r.errors.some((e) => e.includes("apiKey") && e.includes(hostFile)));
+  assert.ok(!r.errors.some((e) => e.includes(userFile)), "the user layer may hold its own key");
+
+  // check catches dangling endpoint references and bad targets/shapes
+  write(hostFile, { endpoints: { e: { target: "not a url", shapes: ["soap"] } }, rules: [{ match: "a/*", endpoint: "missing" }] });
+  write(userFile, { rules: [] });
+  r = checkConfig();
+  assert.ok(r.errors.some((e) => e.includes("not a valid URL")));
+  assert.ok(r.errors.some((e) => e.includes("shapes")));
+  assert.ok(r.errors.some((e) => e.includes('"missing" is not defined')));
+
+  // a clean setup passes, via the CLI too (exit status)
+  write(hostFile, { endpoints: { ollama: { target: "https://ollama.com", shapes: ["openai"] } }, rules: [{ match: "ollama/*", endpoint: "ollama", stripPrefix: true }] });
+  write(userFile, { rules: [{ match: "dup", endpoint: "ollama" }, { match: "dup", endpoint: "ollama" }] });
+  r = checkConfig();
+  assert.deepStrictEqual(r.errors, []);
+  assert.ok(r.warnings.some((w) => w.includes('"dup" appears twice')));
+  const cli = (...args) => execFileSync(process.execPath, ["cli.js", ...args], { env: { ...process.env, PREFIXROUTER_CONFIG: primaryFile }, encoding: "utf8" });
+  assert.ok(cli("config", "check").includes("OK:"));
+
+  // editing commands change only the user layer, never the host file or platform file
+  const hostBefore = fs.readFileSync(hostFile, "utf8");
+  const primaryBefore = fs.readFileSync(primaryFile, "utf8");
+  write(userFile, { rules: [] });
+  cli("add", "--match", "mine/*", "--endpoint", "ollama", "--strip-prefix");
+  assert.strictEqual(fs.readFileSync(hostFile, "utf8"), hostBefore);
+  assert.strictEqual(fs.readFileSync(primaryFile, "utf8"), primaryBefore);
+  assert.ok(JSON.parse(fs.readFileSync(userFile, "utf8")).rules.some((x) => x.match === "mine/*"));
+  assert.throws(() => cli("add", "--match", "z/*", "--endpoint", "nope"), /No endpoint named/ , "unknown endpoint refused");
+
+  // without layers nothing changes: the primary file is the whole config
+  write(primaryFile, { port: 5, endpoints: { a: { target: "http://a.example", shapes: ["openai"] } }, rules: [{ match: "a/*", endpoint: "a" }] });
+  assert.deepStrictEqual(loadConfig().rules, [{ match: "a/*", endpoint: "a" }]);
+
+  delete process.env.PREFIXROUTER_CONFIG;
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
 // server.js streaming self-check: proves both stream paths deliver chunks
 // incrementally (not buffered) against fake upstreams, no live network needed.
 {

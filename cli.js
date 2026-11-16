@@ -10,7 +10,7 @@ try {
   // no .env file -- fine, everything has a built-in default
 }
 
-const { loadConfig, saveConfig, CONFIG_PATH, resolveBindHost } = await import("./lib/config.js");
+const { loadConfig, loadEditable, checkConfig, CONFIG_PATH, resolveBindHost } = await import("./lib/config.js");
 const { startServer } = await import("./server.js");
 const { statsTable } = await import("./lib/stats.js");
 const { addPrice, listPrices, addSubscription, listSubscriptions } = await import("./lib/db.js");
@@ -28,7 +28,7 @@ function parseFlags(argv) {
 }
 
 const [, , cmd, sub, ...rest] = process.argv;
-const isEndpointCmd = cmd === "endpoint" || cmd === "price" || cmd === "subscription" || cmd === "token" || cmd === "ledger";
+const isEndpointCmd = cmd === "endpoint" || cmd === "config" || cmd === "price" || cmd === "subscription" || cmd === "token" || cmd === "ledger";
 const flags = parseFlags(isEndpointCmd ? rest : [sub, ...rest]);
 
 switch (cmd) {
@@ -132,8 +132,9 @@ switch (cmd) {
 
   case "list": {
     const config = loadConfig();
-    console.log(`Config: ${CONFIG_PATH}\n`);
-    console.log("Endpoints:");
+    console.log(`Config: ${CONFIG_PATH}`);
+    if (config.layers) console.log(`Layers (lowest priority first): ${config.layers.join(", ")}`);
+    console.log("\nEndpoints:");
     for (const [name, e] of Object.entries(config.endpoints || {})) {
       console.log(
         `  ${name.padEnd(12)} -> ${e.target}  [${e.shapes.join(",")}]${e.apiKeyEnv ? `  key=${e.apiKeyEnv}` : ""}`
@@ -150,8 +151,20 @@ switch (cmd) {
     break;
   }
 
+  case "config": {
+    if (sub !== "check") { console.error("usage: prefixrouter config check"); process.exit(1); }
+    const r = checkConfig();
+    console.log(`Config: ${CONFIG_PATH}`);
+    for (const l of r.layers) console.log(`  layer ${l.file}: ${!l.exists ? "missing" : l.valid === false ? "INVALID" : `${l.endpoints} endpoint(s), ${l.rules} rule(s)`}`);
+    for (const w of r.warnings) console.log(`warning: ${w}`);
+    for (const e of r.errors) console.log(`error: ${e}`);
+    if (!r.errors.length) console.log(`OK: ${Object.keys(r.merged.endpoints).length} endpoint(s), ${r.merged.rules.length} rule(s) after merging`);
+    process.exit(r.errors.length ? 1 : 0);
+    break;
+  }
+
   case "endpoint": {
-    const config = loadConfig();
+    const { config, save: saveConfig, target } = loadEditable();
     if (sub === "add") {
       if (!flags.name || !flags.target || !flags.shapes) {
         console.error("Usage: prefixrouter endpoint add --name <name> --target <url> --shapes <anthropic|openai|anthropic,openai> [--api-key-env NAME] [--api-key KEY]");
@@ -165,7 +178,7 @@ switch (cmd) {
         ...(flags["api-key"] ? { apiKey: flags["api-key"] } : {}),
       };
       saveConfig(config);
-      console.log(`Added/updated endpoint "${flags.name}"`);
+      console.log(`Added/updated endpoint "${flags.name}" in ${target}`);
     } else if (sub === "remove") {
       if (!flags.name) {
         console.error("Usage: prefixrouter endpoint remove --name <name>");
@@ -187,8 +200,8 @@ switch (cmd) {
       console.error("Usage: prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]");
       process.exit(1);
     }
-    const config = loadConfig();
-    if (!config.endpoints?.[flags.endpoint]) {
+    const { config, save: saveConfig, merged } = loadEditable();
+    if (!(merged || config).endpoints?.[flags.endpoint]) {
       console.error(`No endpoint named "${flags.endpoint}". Create it first with "prefixrouter endpoint add".`);
       process.exit(1);
     }
@@ -215,7 +228,7 @@ switch (cmd) {
       console.error("Usage: prefixrouter remove --match <pattern>");
       process.exit(1);
     }
-    const config = loadConfig();
+    const { config, save: saveConfig } = loadEditable();
     const before = config.rules.length;
     config.rules = config.rules.filter((r) => r.match !== flags.match);
     saveConfig(config);
@@ -238,6 +251,8 @@ Usage:
   prefixrouter endpoint remove --name <name>
   prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]
   prefixrouter remove --match <pattern>
+  prefixrouter config check   (validate the config and any layers; exit 1 on errors)
+  With "layers" in the config, endpoint/add/remove edit only the last layer (the user's file).
 
 Patterns: exact model name ("ollama/kimi-k2.6:cloud") or prefix wildcard ("anthropic/*").
 Rules are matched in config order (top to bottom); the first match wins, so put
