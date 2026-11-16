@@ -1293,4 +1293,75 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   fs.rmSync(work, { recursive: true, force: true });
 }
 
+// OneCLI setup: fetch the agent's proxy credential and CA with the API key, store only those.
+{
+  const { onecliSetup, proxyUrlFrom, OneCliError } = await import("./lib/onecli.js");
+  const API_KEY = "test-api-key-should-never-appear";
+  const TOKEN = "agent-token-abc123";
+  const CA = "-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE-----";
+  const seen = [];
+  let existing = false;
+  let mode = "ok";
+  const onecli = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, auth: req.headers.authorization });
+    if (req.headers.authorization !== `Bearer ${API_KEY}`) { res.writeHead(401).end(); return; }
+    if (mode === "redirect") { res.writeHead(302, { location: "http://127.0.0.1:1/steal" }).end(); return; }
+    if (req.method === "POST" && req.url === "/v1/agents") {
+      res.writeHead(existing ? 409 : 201, { "content-type": "application/json" }).end("{}");
+      existing = true;
+    } else if (req.method === "GET" && req.url === "/v1/container-config?agent=prefixrouter") {
+      const env = mode === "notoken" ? { HTTPS_PROXY: "http://host.docker.internal:10255" } : { HTTPS_PROXY: `http://x:${TOKEN}@host.docker.internal:10255`, NODE_EXTRA_CA_CERTS: "/tmp/ca.pem" };
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ env, caCertificate: CA, caCertificateContainerPath: "/tmp/ca.pem" }));
+    } else { res.writeHead(404).end(); }
+  });
+  await new Promise((r) => onecli.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${onecli.address().port}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prefixrouter-onecli-"));
+  const envFile = path.join(dir, "proxy.env");
+  const caFile = path.join(dir, "ca.pem");
+  const args = { url, apiKey: API_KEY, identifier: "prefixrouter", name: "PrefixRouter", proxy: "127.0.0.1:10255", envFile, caFile };
+
+  const first = await onecliSetup(args);
+  assert.strictEqual(first.created, true, "a missing agent is created");
+  assert.ok(seen.every((r) => r.auth === `Bearer ${API_KEY}`), "the API key is sent as a bearer token");
+  const envText = fs.readFileSync(envFile, "utf8");
+  assert.ok(envText.includes(`HTTPS_PROXY=http://x:${TOKEN}@127.0.0.1:10255\n`), "proxy URL carries the agent token and the host-side address");
+  assert.ok(!envText.includes("host.docker.internal"), "the container-side gateway address is not used");
+  assert.ok(envText.includes(`NODE_EXTRA_CA_CERTS=${caFile}\n`), "env file points at the CA written beside it");
+  assert.strictEqual(fs.statSync(envFile).mode & 0o777, 0o600, "env file is private");
+  assert.strictEqual(fs.statSync(caFile).mode & 0o777, 0o644, "CA file is readable");
+  assert.ok(fs.readFileSync(caFile, "utf8").includes("BEGIN CERTIFICATE"));
+  assert.ok(!envText.includes(API_KEY) && !fs.readFileSync(caFile, "utf8").includes(API_KEY), "the API key is not stored");
+
+  assert.strictEqual((await onecliSetup(args)).created, false, "an existing agent (409) is fine");
+
+  mode = "notoken";
+  await assert.rejects(() => onecliSetup(args), /no access token/, "a config without a token is refused");
+  mode = "ok";
+  await assert.rejects(() => onecliSetup({ ...args, apiKey: "wrong" }), (e) => e instanceof OneCliError && /refused the API key/.test(e.message) && !e.message.includes("wrong-"), "a bad key is refused without echoing it");
+  mode = "redirect";
+  await assert.rejects(() => onecliSetup(args), OneCliError, "a redirect is not followed (the key must not leave the origin)");
+  mode = "ok";
+  await assert.rejects(() => onecliSetup({ ...args, proxy: "not a proxy" }), /host:port/);
+  await assert.rejects(() => onecliSetup({ ...args, envFile: "relative.env" }), /absolute/);
+  assert.throws(() => proxyUrlFrom({ env: { HTTPS_PROXY: "http://x:bad token@h:1" } }, "127.0.0.1:1"), OneCliError);
+
+  // through the real CLI: the key arrives on stdin and nothing secret is printed
+  const outEnv = path.join(dir, "cli.env");
+  const outCa = path.join(dir, "cli-ca.pem");
+  const run = await new Promise((resolve) => {
+    const c = spawn(process.execPath, ["cli.js", "onecli-setup", "--url", url, "--agent", "prefixrouter", "--proxy", "127.0.0.1:10255", "--env-out", outEnv, "--ca-out", outCa], { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH, PREFIXROUTER_LOG_DIR: process.env.PREFIXROUTER_LOG_DIR } });
+    let out = "";
+    c.stdout.on("data", (d) => (out += d)); c.stderr.on("data", (d) => (out += d));
+    c.on("close", (code) => resolve({ code, out }));
+    c.stdin.end(API_KEY + "\n");
+  });
+  assert.strictEqual(run.code, 0, run.out);
+  assert.ok(!run.out.includes(API_KEY) && !run.out.includes(TOKEN), "the CLI never prints the API key or the token");
+  assert.ok(fs.readFileSync(outEnv, "utf8").includes(TOKEN));
+
+  onecli.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
 console.log("all tests passed");

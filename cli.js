@@ -54,6 +54,24 @@ switch (cmd) {
     break;
   }
 
+  case "onecli-setup": {
+    const { onecliSetup, readSecret, OneCliError } = await import("./lib/onecli.js");
+    if (!flags.url || !flags.agent || !flags["env-out"] || !flags["ca-out"] || typeof flags.proxy !== "string") {
+      console.error("usage: prefixrouter onecli-setup --url <OneCLI URL> --agent <identifier> [--name <label>] --proxy <host:port> --env-out <file> --ca-out <file>\n  The OneCLI personal API key is read from the terminal (silently) or from stdin; it is never an argument and never stored.");
+      process.exit(1);
+    }
+    try {
+      const apiKey = await readSecret("OneCLI API key (Overview page): ");
+      const r = await onecliSetup({ url: flags.url, apiKey, identifier: flags.agent, name: flags.name, proxy: flags.proxy, envFile: flags["env-out"], caFile: flags["ca-out"] });
+      console.log(`OneCLI agent "${flags.agent}" ${r.created ? "created" : "already existed"}. Wrote ${r.envFile} (mode 0600) and ${r.caFile}. The API key was not stored.`);
+    } catch (e) {
+      if (!(e instanceof OneCliError)) throw e;
+      console.error(`onecli-setup failed: ${e.message}`);
+      process.exit(1);
+    }
+    break;
+  }
+
   case "token": {
     const { addToken, revokeToken, listTokens, tokensPath } = await import("./lib/auth.js");
     const file = tokensPath(loadConfig());
@@ -252,6 +270,9 @@ Usage:
   prefixrouter add --match <pattern> --endpoint <name> [--strip-prefix | --replace-prefix STR | --rewrite-model NAME]
   prefixrouter remove --match <pattern>
   prefixrouter config check   (validate the config and any layers; exit 1 on errors)
+  prefixrouter onecli-setup --url <OneCLI URL> --agent <id> --proxy <host:port> --env-out <file> --ca-out <file>
+                              (one-shot: fetch this client's OneCLI access token + CA with the personal API key,
+                               read from the terminal or stdin and never stored)
   With "layers" in the config, endpoint/add/remove edit only the last layer (the user's file).
 
 Patterns: exact model name ("ollama/kimi-k2.6:cloud") or prefix wildcard ("anthropic/*").
