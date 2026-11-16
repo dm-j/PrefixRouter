@@ -262,6 +262,22 @@ Prints the segments ranked by size (units, share, average per request), a per-ro
 
 `prefixrouter burn [--days 14]` compares each day's credit with the daily budget (`credit ÷ 30`) and shows how many days the monthly credit would last at that day's rate (`creditLastsDays`; 30 = exactly on budget). A summary line gives the 7-day average, the streak of days in a row over budget, and the runway at the average rate. The provider is **OVER BUDGET** when credit over the last 7 complete days (today is partial, so excluded) exceeds their budget; `stats` prints a `WARNING` line in that case and `burn` exits 1, so it can drive a cron alert.
 
+## Config layers (optional, shared + per-user files)
+
+For a shared host, `config.json` can name extra files in `"layers"`, lowest priority first:
+
+```json
+{ "port": 8787, "layers": ["/etc/hive/prefixrouter/host.json", "/home/alice/prefixrouter-user.json"] }
+```
+
+- A layer may contain only `endpoints` and `rules`. Anything else (`port`, `host`, `auth`, `ledger`, `dumpLastBody`, `layers`) belongs to the main file; a layer that sets one is rejected.
+- **Endpoints** merge by name, field by field: a user file can change one field (say `timeoutMs`) of a shared endpoint, or add its own.
+- **Rules** are checked highest layer first, then the next, then the main file's own; first match wins. To override a shared alias, put a rule with the same `match` in the higher layer; it is used before the shared one is looked at.
+- A literal `apiKey` is refused in any layer but the last (shared files are readable by others). Use `apiKeyEnv` or a credential proxy.
+- A missing layer file counts as empty. A layer that fails to parse or validate is reported once on stderr and its last good content keeps being used (or it is skipped, if it was never good), so a bad edit cannot stop inference.
+- Files are re-read on every request, so edits apply immediately; the in-memory cache state is unaffected.
+- `prefixrouter config check` validates everything strictly (forbidden keys, dangling endpoint names, bad targets/shapes, literal keys) and exits 1 on errors; run it before installing a changed file. With layers, `add`, `remove` and `endpoint add|remove` edit only the last layer.
+
 ## Egress proxy support
 
 Outbound `fetch()` calls honor `HTTPS_PROXY`/`NO_PROXY` via Node's native `--use-env-proxy` flag — no proxy-agent dependency. The bundled `./prefixrouter` script and `npm run serve` both default `HTTPS_PROXY` to `http://127.0.0.1:10255`, the OneCLI *gateway* (OneCLI's dashboard is on 10254; the proxy is not). Override the env var to point elsewhere, or unset it to fetch directly.
