@@ -1344,7 +1344,7 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   mode = "ok";
   await assert.rejects(() => onecliSetup({ ...args, proxy: "not a proxy" }), /host:port/);
   await assert.rejects(() => onecliSetup({ ...args, envFile: "relative.env" }), /absolute/);
-  assert.throws(() => proxyUrlFrom({ env: { HTTPS_PROXY: "http://x:bad token@h:1" } }, "127.0.0.1:1"), OneCliError);
+  assert.throws(() => proxyUrlFrom({ env: { HTTPS_PROXY: "http://x:bad$token@h:1" } }, "127.0.0.1:1"), OneCliError);
 
   // through the real CLI: the key arrives on stdin and nothing secret is printed
   const outEnv = path.join(dir, "cli.env");
