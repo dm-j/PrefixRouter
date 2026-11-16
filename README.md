@@ -286,6 +286,7 @@ Using a credential-injecting proxy such as OneCLI, so provider keys never sit in
 
 - **Proxy credentials** go in the URL: `HTTPS_PROXY=http://x:<agent access token>@127.0.0.1:10255`. They are sent to the proxy as `Proxy-Authorization` (covered by a test).
 - **Trust the proxy's CA.** Such a proxy intercepts TLS, so Node must trust its certificate authority: `NODE_EXTRA_CA_CERTS=/path/to/gateway-ca.pem` (OneCLI serves it at `/v1/gateway/ca` on its dashboard port).
+- **Getting the token and CA: `prefixrouter onecli-setup`.** OneCLI's dashboard never shows an agent's token; programs fetch it with the project's personal API key (Overview page). `prefixrouter onecli-setup --url http://127.0.0.1:10254 --agent prefixrouter --proxy 127.0.0.1:10255 --env-out <file> --ca-out <file>` creates the agent if it is missing, fetches its config, and writes the env file (mode 0600, `HTTPS_PROXY` plus `NODE_EXTRA_CA_CERTS`) and the CA. The API key is read from the terminal (silently) or stdin, used for those two calls and never stored, because it can manage every agent and secret and the running router should not hold it. Re-run it after rotating a token.
 - **Bypass it for local backends** (Ollama, LM Studio on localhost): `NO_PROXY=localhost,127.0.0.1`.
 - **Keep the credential out of process arguments.** Put these variables in an environment file (mode 0600, for example a systemd `EnvironmentFile=`), never in a command line or a `docker run -e`, where `ps` shows them to every local user.
 
