@@ -266,6 +266,22 @@ Prints the segments ranked by size (units, share, average per request), a per-ro
 
 Outbound `fetch()` calls honor `HTTPS_PROXY`/`NO_PROXY` via Node's native `--use-env-proxy` flag — no proxy-agent dependency. The bundled `./prefixrouter` script and `npm run serve` both set `HTTPS_PROXY` to a local auth-injecting proxy (e.g. OneCLI) by default; override the env var to point elsewhere, or unset it to fetch directly.
 
+## Authentication (optional, per-deployment tokens)
+
+Off by default, so existing setups are unchanged. For a host shared by several tenants, set `"auth": { "mode": "token" }` in `config.json`. Every request then needs a deployment token in the `x-prefixrouter-token` header, including `GET /`, `/status` and `/aliases`; without a valid one the router answers `401` before reading the body. A bad `auth` setting makes the router answer `500` rather than serve unauthenticated.
+
+The token authenticates a *deployment* (its trusted gateway), not an agent: do not put it where agents can read it. The router takes `tenantId` and `deploymentId` from the token's record, never from caller headers, and writes them (with `authTokenId`) to the JSONL logs. Caller-supplied attribution such as `x-agent-group` is still logged as before but is only a claim. The token is not forwarded upstream.
+
+```bash
+prefixrouter token add --id depl-a1 --tenant tenant-a --deployment depl-a1 --out ./depl-a1.token
+prefixrouter token list
+prefixrouter token revoke --id depl-a1      # takes effect on the next request, no restart
+```
+
+`token add` writes the token to `--out` (mode 0600, refuses to overwrite) and never prints it; only its SHA-256 goes into `tokens.json` (mode 0600; path via `auth.tokensFile` or `PREFIXROUTER_TOKENS_FILE`). Tokens look like `prt1.<id>.<secret>`; the id is not secret. Tokens are not expired automatically, so rotate by adding a new token and revoking the old one.
+
+A token is a shared secret: anyone who can read it can act as that deployment, and it travels in the clear unless the connection is protected. Keep the router on loopback or a private network, or put TLS in front of it. Mutual TLS is the planned stronger mode (see `docs/HIVE.md`).
+
 ## Debugging: dumping the last request
 
 By default nothing is dumped. To inspect the last outgoing OpenAI-shaped request body while debugging, set `PREFIXROUTER_DEBUG_LAST_REQUEST=<file>`. It is written with mode 0600 and overwritten on every request. It contains the full prompt, so use a private location and turn it off afterwards. (Older versions wrote it unconditionally to a fixed file under `/tmp`.)

@@ -8,6 +8,7 @@ import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./
 import { isMimeSupported, extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
 import { isAvailable, recordFailure, recordSuccess, resetHealth } from "./lib/health.js";
 import { resolveBindHost } from "./lib/config.js";
+import { addToken, revokeToken, listTokens, hashToken, TOKEN_HEADER } from "./lib/auth.js";
 
 // keep test traffic out of the real logs/ + usage.db (LOG_DIR is read when lib/log.js loads;
 // server.js, which pulls it in, is only imported dynamically below, after this line)
@@ -893,6 +894,107 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   srv.close();
   upstream.close();
   fs.unlinkSync(tmpCfg);
+}
+
+// per-deployment token authentication (auth.mode "token")
+{
+  const received = [];
+  const upstream = await new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        received.push({ headers: req.headers, body: Buffer.concat(chunks).toString("utf8") });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "x", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], model: "x", stop_reason: "end_turn", usage: {} }));
+      });
+    });
+    server.listen(0, () => resolve(server));
+  });
+
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "prefixrouter-auth-"));
+  const tokensFile = path.join(work, "tokens.json");
+  const cfgFile = path.join(work, "config.json");
+  const tokenOut = path.join(work, "dep-a.token");
+  const writeCfg = (auth) => fs.writeFileSync(cfgFile, JSON.stringify({
+    port: 0, auth,
+    endpoints: { up: { target: `http://localhost:${upstream.address().port}`, shapes: ["anthropic"] } },
+    rules: [{ match: "pass/*", endpoint: "up", stripPrefix: true }],
+  }));
+  process.env.PREFIXROUTER_CONFIG = cfgFile;
+  process.env.PREFIXROUTER_TOKENS_FILE = tokensFile;
+  writeCfg({ mode: "token" });
+
+  addToken({ file: tokensFile, id: "dep-a", tenantId: "tenant-a", deploymentId: "depl-a1", hostId: "hive", outFile: tokenOut });
+  const tokenA = fs.readFileSync(tokenOut, "utf8").trim();
+  assert.strictEqual(fs.statSync(tokenOut).mode & 0o777, 0o600, "token file is private");
+  assert.strictEqual(fs.statSync(tokensFile).mode & 0o777, 0o600, "tokens file is private");
+  assert.ok(!fs.readFileSync(tokensFile, "utf8").includes(tokenA), "plaintext token is never stored");
+  assert.ok(fs.readFileSync(tokensFile, "utf8").includes(hashToken(tokenA)), "only the hash is stored");
+  assert.throws(() => addToken({ file: tokensFile, id: "dep-a", tenantId: "t", deploymentId: "d", outFile: path.join(work, "x") }), /already exists/);
+  assert.throws(() => addToken({ file: tokensFile, id: "dep-b", tenantId: "t", deploymentId: "d", outFile: tokenOut }), { code: "EEXIST" }, "never overwrites an existing token file");
+  assert.deepStrictEqual(listTokens(tokensFile).map((t) => t.id), ["dep-a"]);
+
+  const { startServer } = await import("./server.js");
+  const srv = startServer(0, "127.0.0.1");
+  await new Promise((resolve) => srv.on("listening", resolve));
+  const port = srv.address().port;
+  const call = (method, p, headers = {}, body) => new Promise((resolve, reject) => {
+    const r = http.request({ host: "127.0.0.1", port, path: p, method, headers: { "content-type": "application/json", ...headers } }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") }));
+    });
+    r.on("error", reject);
+    r.end(body === undefined ? undefined : JSON.stringify(body));
+  });
+  const msg = { model: "pass/x", messages: [{ role: "user", content: "hi" }] };
+
+  assert.strictEqual((await call("POST", "/v1/messages", {}, msg)).status, 401, "no token -> 401");
+  assert.strictEqual((await call("POST", "/v1/messages", { [TOKEN_HEADER]: "garbage" }, msg)).status, 401, "malformed token -> 401");
+  const wrongSecret = tokenA.split(".").slice(0, 2).join(".") + ".AAAA";
+  assert.strictEqual((await call("POST", "/v1/messages", { [TOKEN_HEADER]: wrongSecret }, msg)).status, 401, "right id, wrong secret -> 401");
+  assert.strictEqual((await call("POST", "/v1/messages", { authorization: `Bearer ${tokenA}` }, msg)).status, 401, "token in the wrong header does not count");
+  assert.strictEqual((await call("GET", "/status")).status, 401, "GET /status needs a token too");
+  assert.strictEqual((await call("GET", "/")).status, 401, "GET / (config disclosure) needs a token too");
+  assert.strictEqual(received.length, 0, "nothing reaches the upstream without a valid token");
+
+  const ok = await call("POST", "/v1/messages", { [TOKEN_HEADER]: tokenA, "x-agent-group": "claims-to-be-someone", "x-tenant-id": "evil-tenant" }, msg);
+  assert.strictEqual(ok.status, 200, "valid token is routed");
+  assert.strictEqual(received.length, 1);
+  assert.ok(!(TOKEN_HEADER in received[0].headers), "the deployment token is never forwarded upstream");
+  assert.ok(!JSON.stringify(received[0]).includes(tokenA), "the token appears nowhere in the upstream request");
+  assert.strictEqual((await call("GET", "/status", { [TOKEN_HEADER]: tokenA })).status, 200, "GET /status works with a token");
+
+  // revocation takes effect without a restart
+  revokeToken({ file: tokensFile, id: "dep-a" });
+  assert.strictEqual((await call("POST", "/v1/messages", { [TOKEN_HEADER]: tokenA }, msg)).status, 401, "revoked token -> 401");
+  assert.strictEqual(received.length, 1);
+
+  // verified identity comes from the token record, never from caller headers; secrets stay out of logs
+  const logDir = process.env.PREFIXROUTER_LOG_DIR;
+  const logText = fs.readdirSync(logDir).filter((f) => f.endsWith(".jsonl")).map((f) => fs.readFileSync(path.join(logDir, f), "utf8")).join("");
+  const lines = logText.trim().split("\n").map((l) => JSON.parse(l));
+  const served = lines.filter((l) => l.logtype === "request-start" && l.authTokenId === "dep-a");
+  assert.ok(served.length >= 1 && served.every((l) => l.tenantId === "tenant-a" && l.deploymentId === "depl-a1"), "log lines carry the verified identity");
+  assert.ok(!logText.includes("evil-tenant"), "a caller-supplied tenant header is ignored");
+  assert.ok(lines.some((l) => l.logtype === "auth_failure" && l.reason === "missing_token"));
+  assert.ok(lines.some((l) => l.logtype === "auth_failure" && l.reason === "token_revoked" && l.authTokenId === "dep-a"));
+  assert.ok(!logText.includes(tokenA) && !logText.includes(wrongSecret), "no token value is ever logged");
+
+  // a broken auth setting fails closed instead of serving unauthenticated
+  writeCfg({ mode: "bogus" });
+  assert.strictEqual((await call("POST", "/v1/messages", {}, msg)).status, 500);
+  // auth off (the default) leaves everything open, as on main
+  writeCfg({ mode: "off" });
+  assert.strictEqual((await call("POST", "/v1/messages", {}, msg)).status, 200);
+  writeCfg(undefined);
+  assert.strictEqual((await call("POST", "/v1/messages", {}, msg)).status, 200, "no auth block -> off");
+
+  delete process.env.PREFIXROUTER_TOKENS_FILE;
+  srv.close();
+  upstream.close();
+  fs.rmSync(work, { recursive: true, force: true });
 }
 
 console.log("all tests passed");

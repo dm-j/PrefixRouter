@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./lib/config.js";
+import { authenticate, authMode, identityLog } from "./lib/auth.js";
 import { resolveRoute, resolveEndpoint, resolveShape, parseChain } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 import { getProviderTransform } from "./lib/providers/index.js";
@@ -125,6 +126,7 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
     endpoint: rule.endpoint,
     simpleName: rule.simpleName,
     agentGroup: req.headers["x-agent-group"],
+    ...identityLog(req),
     target: hostOnly(endpoint.target),
     requestBytes: Buffer.byteLength(outBodyStr),
   };
@@ -286,6 +288,7 @@ async function deliverOpenAI(req, res, rule, endpoint, body, upModel, correlatio
     endpoint: rule.endpoint,
     simpleName: rule.simpleName,
     agentGroup: req.headers["x-agent-group"],
+    ...identityLog(req),
     target: hostOnly(endpoint.target),
     requestBytes: Buffer.byteLength(oaBodyStr),
   };
@@ -396,7 +399,7 @@ function msgPreview(message) {
 
 async function attemptDelivery(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId, sessionId) {
   const model = body.model;
-  const logBase = { correlationId, "sender-correlation-id": senderCorrelationId, model, upstreamModel: upModel, endpoint: rule.endpoint, simpleName: rule.simpleName, agentGroup: req.headers["x-agent-group"] };
+  const logBase = { correlationId, "sender-correlation-id": senderCorrelationId, model, upstreamModel: upModel, endpoint: rule.endpoint, simpleName: rule.simpleName, agentGroup: req.headers["x-agent-group"], ...identityLog(req) };
   let lastErr;
   for (let attempt = 0; attempt <= health.RETRY_ATTEMPTS; attempt++) {
     try {
@@ -624,6 +627,29 @@ function handleAliases(res, config) {
 
 export function startServer(port, host) {
   const server = http.createServer(async (req, res) => {
+    // Authentication gate: with auth.mode "token" every route needs a valid
+    // deployment token (including GET /, /status and /aliases, which reveal
+    // configuration and usage). The body is never read before this passes.
+    const config0 = loadConfig();
+    let mode;
+    try {
+      mode = authMode(config0);
+    } catch (err) {
+      // A broken auth setting must fail closed, not serve unauthenticated or crash.
+      res.writeHead(500, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: { type: "configuration_error", message: "router authentication is misconfigured" } }));
+    }
+    if (mode !== "off") {
+      const result = authenticate(req, config0);
+      if (!result.ok) {
+        const correlationId = crypto.randomUUID();
+        // Log the reason and the request line; never the token itself.
+        logRequest({ correlationId, logtype: "auth_failure", level: LEVEL.WARN, status: 401, reason: result.reason, authTokenId: result.tokenId, method: req.method, path: req.url?.split("?")[0], remote: req.socket.remoteAddress });
+        res.writeHead(401, { "content-type": "application/json", "www-authenticate": "x-prefixrouter-token" });
+        return res.end(JSON.stringify({ error: { type: "authentication_error", message: "missing or invalid deployment token", correlationId } }));
+      }
+      req.identity = result.identity;
+    }
     if (req.method === "GET" && (req.url === "/readme" || req.url === "/")) {
       return handleReadme(res, loadConfig());
     }

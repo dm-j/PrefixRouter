@@ -16,7 +16,7 @@ own egress gateway. See `hive-infra/docs/host-services.md`.
 | # | Change | Why |
 |---|---|---|
 | 1 | Configurable bind address (`--host`, `PREFIXROUTER_HOST`, config `host`); default unchanged (all interfaces) so `main` behaviour is kept and existing container setups still work. Hive sets it explicitly | It listened on all interfaces with no way to restrict it. **Done** |
-| 2 | Verified caller identity (deployment authentication) | Attribution headers like `x-agent-group` are caller-supplied and forgeable; v0.5 section 10.2 |
+| 2 | Verified caller identity: per-deployment token (`auth.mode: "token"`, `x-prefixrouter-token`, `prefixrouter token add/list/revoke`). Verified `tenantId`/`deploymentId`/`authTokenId` go into the JSONL logs; off by default. **Done (token mode).** mTLS is the planned stronger mode, see below | Attribution headers like `x-agent-group` are caller-supplied and forgeable; v0.5 section 10.2 |
 | 3 | Sealed, append-only ledger segments with stable event IDs | Logs are rotated away after 5 days; v0.5 section 11.3 |
 | 4 | systemd unit and Linux install notes | Only a macOS launchd installer exists |
 | 6 | Request dump off by default: the last outgoing OpenAI-shaped request body (prompts included) was written on every request to a fixed, world-readable `/tmp/prefixrouter-last-request.json`. It is now opt-in via `PREFIXROUTER_DEBUG_LAST_REQUEST=<file>` and written mode 0600. **Done.** Candidate to send to `main` | Leaked conversations to every local account on a shared host |
@@ -24,3 +24,22 @@ own egress gateway. See `hive-infra/docs/host-services.md`.
 
 Each change should keep default behaviour compatible with `main` unless a
 setting is turned on.
+
+## Planned: mutual TLS (future)
+
+The token is the first, simple credential. The intended stronger mode, per
+architecture v0.5 section 10.2, is **mTLS between the deployment's egress
+gateway and PrefixRouter**: a deployment key/certificate anchored to a
+tenant authorization or operator-signed enrollment grant, independently
+revocable, with nothing shared in a header. It needs certificate enrollment,
+rotation and revocation to be designed first. The router already keeps the
+credential separate from what the rest of the code consumes (`req.identity`,
+`lib/auth.js`), so adding `auth.mode: "mtls"` should not change routing,
+logging or the ledger. Tokens would then be retired or kept as a fallback.
+
+Not yet done on this branch: carry `tenantId`/`deploymentId` into the SQLite
+`events` / `request_context` tables (they are in the JSONL logs only); that
+belongs with the sealed-ledger change (#3).
+
+Note: `with-router` (a developer launcher Hive does not use) still writes its
+log to the fixed path `/tmp/prefixrouter.log`.

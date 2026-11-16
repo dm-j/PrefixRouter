@@ -28,13 +28,31 @@ function parseFlags(argv) {
 }
 
 const [, , cmd, sub, ...rest] = process.argv;
-const isEndpointCmd = cmd === "endpoint" || cmd === "price" || cmd === "subscription";
+const isEndpointCmd = cmd === "endpoint" || cmd === "price" || cmd === "subscription" || cmd === "token";
 const flags = parseFlags(isEndpointCmd ? rest : [sub, ...rest]);
 
 switch (cmd) {
   case "serve": {
     const config = loadConfig();
     startServer(Number(flags.port) || config.port || 8787, resolveBindHost({ flag: flags.host, config }));
+    break;
+  }
+
+  case "token": {
+    const { addToken, revokeToken, listTokens, tokensPath } = await import("./lib/auth.js");
+    const file = tokensPath(loadConfig());
+    if (sub === "add") {
+      addToken({ file, id: flags.id, tenantId: flags.tenant, deploymentId: flags.deployment, hostId: flags.host, note: flags.note, outFile: flags.out });
+      console.log(`Token "${flags.id}" created for tenant "${flags.tenant}", deployment "${flags.deployment}". Token written to ${flags.out} (mode 0600); only its hash is stored in ${file}.`);
+    } else if (sub === "revoke") {
+      revokeToken({ file, id: flags.id });
+      console.log(`Token "${flags.id}" revoked.`);
+    } else if (sub === "list") {
+      console.table(listTokens(file));
+    } else {
+      console.error("usage: prefixrouter token add --id <id> --tenant <t> --deployment <d> [--host <h>] [--note <text>] --out <file>\n       prefixrouter token revoke --id <id>\n       prefixrouter token list");
+      process.exit(1);
+    }
     break;
   }
 
