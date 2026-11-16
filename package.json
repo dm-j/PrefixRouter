@@ -7,7 +7,7 @@
     "prefixrouter": "./cli.js"
   },
   "scripts": {
-    "serve": "HTTPS_PROXY=http://127.0.0.1:10254 node --use-env-proxy cli.js serve",
+    "serve": "HTTPS_PROXY=http://127.0.0.1:10255 node --use-env-proxy cli.js serve",
     "test": "node test.js"
   }
 }

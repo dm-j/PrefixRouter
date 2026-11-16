@@ -264,7 +264,14 @@ Prints the segments ranked by size (units, share, average per request), a per-ro
 
 ## Egress proxy support
 
-Outbound `fetch()` calls honor `HTTPS_PROXY`/`NO_PROXY` via Node's native `--use-env-proxy` flag — no proxy-agent dependency. The bundled `./prefixrouter` script and `npm run serve` both set `HTTPS_PROXY` to a local auth-injecting proxy (e.g. OneCLI) by default; override the env var to point elsewhere, or unset it to fetch directly.
+Outbound `fetch()` calls honor `HTTPS_PROXY`/`NO_PROXY` via Node's native `--use-env-proxy` flag — no proxy-agent dependency. The bundled `./prefixrouter` script and `npm run serve` both default `HTTPS_PROXY` to `http://127.0.0.1:10255`, the OneCLI *gateway* (OneCLI's dashboard is on 10254; the proxy is not). Override the env var to point elsewhere, or unset it to fetch directly.
+
+Using a credential-injecting proxy such as OneCLI, so provider keys never sit in this router's config:
+
+- **Proxy credentials** go in the URL: `HTTPS_PROXY=http://x:<agent access token>@127.0.0.1:10255`. They are sent to the proxy as `Proxy-Authorization` (covered by a test).
+- **Trust the proxy's CA.** Such a proxy intercepts TLS, so Node must trust its certificate authority: `NODE_EXTRA_CA_CERTS=/path/to/gateway-ca.pem` (OneCLI serves it at `/v1/gateway/ca` on its dashboard port).
+- **Bypass it for local backends** (Ollama, LM Studio on localhost): `NO_PROXY=localhost,127.0.0.1`.
+- **Keep the credential out of process arguments.** Put these variables in an environment file (mode 0600, for example a systemd `EnvironmentFile=`), never in a command line or a `docker run -e`, where `ps` shows them to every local user.
 
 ## Authentication (optional, per-deployment tokens)
 

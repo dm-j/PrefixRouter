@@ -8,6 +8,8 @@ import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./
 import { isMimeSupported, extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
 import { isAvailable, recordFailure, recordSuccess, resetHealth } from "./lib/health.js";
 import { resolveBindHost } from "./lib/config.js";
+import { spawn } from "node:child_process";
+import net from "node:net";
 import { addToken, revokeToken, listTokens, hashToken, TOKEN_HEADER } from "./lib/auth.js";
 import { ledgerSettings, segmentStart, recordLedger, sealDue, recoverOnStartup, verifySealed, toLedgerEvent } from "./lib/ledger.js";
 
@@ -1123,6 +1125,60 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   upstream.close();
   fs.rmSync(e2e, { recursive: true, force: true });
   fs.rmSync(root, { recursive: true, force: true });
+}
+
+// outbound proxy wiring (what a credential-injecting proxy such as OneCLI needs):
+// credentials in HTTPS_PROXY reach the proxy as Proxy-Authorization, and NO_PROXY bypasses it.
+{
+  const connects = [];
+  const proxy = http.createServer();
+  proxy.on("connect", (req, socket) => {
+    connects.push({ target: req.url, auth: req.headers["proxy-authorization"] });
+    socket.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+  });
+  await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const freePort = () => new Promise((resolve) => { const s = net.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "prefixrouter-proxy-"));
+  const cfg = path.join(work, "config.json");
+  fs.writeFileSync(cfg, JSON.stringify({
+    endpoints: { remote: { target: "https://provider.invalid", shapes: ["anthropic"] } },
+    rules: [{ match: "remote/*", endpoint: "remote", stripPrefix: true }],
+  }));
+
+  async function throughRouter(extraEnv) {
+    const port = await freePort();
+    const child = spawn(process.execPath, ["--use-env-proxy", "cli.js", "serve", "--port", String(port), "--host", "127.0.0.1"], {
+      env: { PATH: process.env.PATH, HOME: work, PREFIXROUTER_CONFIG: cfg, PREFIXROUTER_LOG_DIR: path.join(work, "logs"), NODE_NO_WARNINGS: "1", ...extraEnv },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await new Promise((resolve, reject) => {
+      child.stdout.on("data", (d) => String(d).includes("listening") && resolve());
+      child.on("exit", () => reject(new Error("router exited early")));
+      setTimeout(() => reject(new Error("router did not start")), 10000);
+    });
+    const status = await new Promise((resolve, reject) => {
+      const r = http.request({ host: "127.0.0.1", port, path: "/v1/messages", method: "POST", headers: { "content-type": "application/json" } },
+        (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); });
+      r.on("error", reject);
+      r.end(JSON.stringify({ model: "remote/m", messages: [{ role: "user", content: "hi" }] }));
+    });
+    child.kill();
+    return status;
+  }
+
+  const proxyUrl = `http://x:secret-token@127.0.0.1:${proxy.address().port}`;
+  await throughRouter({ HTTPS_PROXY: proxyUrl });
+  assert.ok(connects.length >= 1, "the request went through the proxy (a failed connection is retried, so possibly several times)");
+  const expectedAuth = "Basic " + Buffer.from("x:secret-token").toString("base64");
+  assert.ok(connects.every((c) => c.target === "provider.invalid:443" && c.auth === expectedAuth), "every connection carries the credentials from the proxy URL as Proxy-Authorization");
+
+  const before = connects.length;
+  await throughRouter({ HTTPS_PROXY: proxyUrl, NO_PROXY: "provider.invalid" });
+  assert.strictEqual(connects.length, before, "NO_PROXY bypasses the proxy");
+
+  proxy.close();
+  fs.rmSync(work, { recursive: true, force: true });
 }
 
 console.log("all tests passed");
