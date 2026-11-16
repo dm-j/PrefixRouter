@@ -9,6 +9,7 @@ import { isMimeSupported, extractContentMimeTypes, unsupportedMimeTypes } from "
 import { isAvailable, recordFailure, recordSuccess, resetHealth } from "./lib/health.js";
 import { resolveBindHost } from "./lib/config.js";
 import { addToken, revokeToken, listTokens, hashToken, TOKEN_HEADER } from "./lib/auth.js";
+import { ledgerSettings, segmentStart, recordLedger, sealDue, recoverOnStartup, verifySealed, toLedgerEvent } from "./lib/ledger.js";
 
 // keep test traffic out of the real logs/ + usage.db (LOG_DIR is read when lib/log.js loads;
 // server.js, which pulls it in, is only imported dynamically below, after this line)
@@ -995,6 +996,133 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   srv.close();
   upstream.close();
   fs.rmSync(work, { recursive: true, force: true });
+}
+
+// sealed, append-only inference ledger
+{
+  const day = (h, m = 0) => new Date(Date.UTC(2026, 10, 14, h, m, 5));
+  // settings and segment alignment
+  assert.strictEqual(ledgerSettings({}, {}), null, "off unless configured");
+  assert.throws(() => ledgerSettings({ ledger: { dir: "/x" } }, {}), /hostId/);
+  assert.throws(() => ledgerSettings({ ledger: { dir: "/x", hostId: "h", segmentMinutes: 7 } }, {}), /divides a day/);
+  assert.strictEqual(segmentStart(day(12, 34), 60).toISOString(), "2026-11-14T12:00:00.000Z");
+  assert.strictEqual(segmentStart(day(12, 34), 15).toISOString(), "2026-11-14T12:30:00.000Z");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "prefixrouter-ledger-"));
+  const cfg = { ledger: { dir: root, hostId: "hive" } };
+  const line = (extra = {}) => ({
+    "timestamp-utc": day(12, 10).toISOString(), logtype: "request-stats", correlationId: "c1", model: "oa/m", upstreamModel: "m",
+    endpoint: "oa", status: 200, ttftMs: 40, ttcMs: 900, tokens: { inputTokens: 10, cacheReadInputTokens: 3, cacheCreationInputTokens: 2, outputTokens: 7 },
+    costUsd: 0.001, tenantId: "tenant-a", deploymentId: "depl-a1", authTokenId: "dep-a", agentGroup: "claimed-group", sessionId: "s1", ...extra,
+  });
+
+  // disabled: nothing is written
+  recordLedger(line(), {}, day(12, 10));
+  assert.ok(!fs.existsSync(path.join(root, "active")), "no ledger files unless configured");
+
+  // only inference outcomes are recorded; retried attempts are separate events with distinct ids
+  recordLedger({ ...line(), logtype: "request-start" }, cfg, day(12, 10));
+  recordLedger({ ...line(), logtype: "failure" }, cfg, day(12, 10));
+  assert.ok(!fs.existsSync(path.join(root, "active")), "request-start and failure are not ledger events");
+  recordLedger(line({ logtype: "retry_failure", attempt: 1, status: undefined, tokens: undefined, costUsd: undefined, errorCode: "ECONNREFUSED" }), cfg, day(12, 10));
+  recordLedger(line({ logtype: "retry_failure", attempt: 2, status: undefined, tokens: undefined, costUsd: undefined, errorCode: "ECONNREFUSED" }), cfg, day(12, 11));
+  recordLedger(line(), cfg, day(12, 12));
+  const activeDir = path.join(root, "active");
+  assert.deepStrictEqual(fs.readdirSync(activeDir), ["20261114T1200Z.jsonl"], "one active file per period");
+  const events = fs.readFileSync(path.join(activeDir, "20261114T1200Z.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.strictEqual(events.length, 3);
+  assert.strictEqual(new Set(events.map((e) => e.eventId)).size, 3, "every attempt has its own eventId");
+  const done = events[2];
+  assert.deepStrictEqual([done.hostId, done.tenantId, done.deploymentId, done.authTokenId, done.provider, done.status], ["hive", "tenant-a", "depl-a1", "dep-a", "oa", 200]);
+  assert.deepStrictEqual(done.tokens, { input: 10, cacheRead: 3, cacheCreation: 2, output: 7 });
+  assert.deepStrictEqual(done.claimed, { agentGroup: "claimed-group", sessionId: "s1" }, "claims are kept apart from verified identity");
+  assert.strictEqual(events[0].status, "error", "a failed attempt is recorded as an error");
+  const text = JSON.stringify(events);
+  assert.ok(!/content|messages|prompt|token\b/i.test(Object.keys(done).join(" ")), "no content fields");
+
+  // nothing is sealed while the period is still open
+  assert.deepStrictEqual(sealDue(cfg, day(12, 59)), []);
+  assert.ok(!fs.existsSync(path.join(root, "sealed")));
+
+  // sealing after the period ends: atomic, hashed, read-only, manifest-backed
+  const sealed = sealDue(cfg, day(13, 0));
+  assert.strictEqual(sealed.length, 1);
+  assert.ok(sealed[0].endsWith(path.join("sealed", "hosts", "hive", "2026", "11", "14", "1200.jsonl")));
+  assert.strictEqual(fs.statSync(sealed[0]).mode & 0o777, 0o440, "sealed segment is read-only");
+  assert.deepStrictEqual(fs.readdirSync(activeDir), [], "active file is gone once sealed");
+  const manifest = JSON.parse(fs.readFileSync(sealed[0].replace(/\.jsonl$/, ".manifest.json"), "utf8"));
+  assert.strictEqual(manifest.eventCount, 3);
+  assert.strictEqual(manifest.sha256.length, 64);
+  assert.deepStrictEqual(sealDue(cfg, day(14, 0)), [], "sealing again is a no-op");
+  assert.deepStrictEqual(verifySealed(root), { checked: 1, problems: [] });
+
+  // tampering with a sealed segment is detected
+  fs.chmodSync(sealed[0], 0o640);
+  fs.appendFileSync(sealed[0], '{"forged":true}\n');
+  const bad = verifySealed(root);
+  assert.ok(bad.problems.some((p) => /sha256 mismatch/.test(p)) && bad.problems.some((p) => /size/.test(p)), "forged edit is reported");
+
+  // crash recovery: an old active file with a partial last line is sealed without it
+  const crashed = path.join(root, "active", "20261114T1300Z.jsonl");
+  const good = JSON.stringify(toLedgerEvent(line(), "hive"));
+  fs.writeFileSync(crashed, good + "\n" + good.slice(0, 20));
+  const rec = recoverOnStartup(cfg, day(15, 0));
+  assert.strictEqual(rec.sealed.length, 1);
+  const m2 = JSON.parse(fs.readFileSync(rec.sealed[0].replace(/\.jsonl$/, ".manifest.json"), "utf8"));
+  assert.strictEqual(m2.eventCount, 1);
+  assert.strictEqual(m2.droppedPartialBytes, 20, "the partial line is dropped and counted");
+  // the current period's file keeps being appended to after a restart, tail repaired
+  const cur = path.join(root, "active", "20261114T1500Z.jsonl");
+  fs.writeFileSync(cur, good + "\n" + good.slice(0, 5));
+  recoverOnStartup(cfg, day(15, 30));
+  assert.ok(fs.readFileSync(cur, "utf8").endsWith("\n") && fs.readFileSync(cur, "utf8").trim().split("\n").length === 1);
+
+  // end to end: a routed request becomes a ledger event with verified identity and no prompt text
+  const upstream = await new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "x", type: "message", role: "assistant", content: [{ type: "text", text: "reply-secret" }], model: "x", stop_reason: "end_turn", usage: { input_tokens: 11, output_tokens: 5 } }));
+      });
+    });
+    server.listen(0, () => resolve(server));
+  });
+  const e2e = fs.mkdtempSync(path.join(os.tmpdir(), "prefixrouter-ledger-e2e-"));
+  const cfgFile = path.join(e2e, "config.json");
+  fs.writeFileSync(cfgFile, JSON.stringify({
+    port: 0, auth: { mode: "token" }, ledger: { dir: path.join(e2e, "ledger"), hostId: "hive-test" },
+    endpoints: { up: { target: `http://localhost:${upstream.address().port}`, shapes: ["anthropic"] } },
+    rules: [{ match: "pass/*", endpoint: "up", stripPrefix: true }],
+  }));
+  process.env.PREFIXROUTER_CONFIG = cfgFile;
+  process.env.PREFIXROUTER_TOKENS_FILE = path.join(e2e, "tokens.json");
+  const tokOut = path.join(e2e, "t.token");
+  addToken({ file: process.env.PREFIXROUTER_TOKENS_FILE, id: "dep-z", tenantId: "tenant-z", deploymentId: "depl-z1", outFile: tokOut });
+  const tok = fs.readFileSync(tokOut, "utf8").trim();
+  const { startServer } = await import("./server.js");
+  const srv = startServer(0, "127.0.0.1");
+  await new Promise((resolve) => srv.on("listening", resolve));
+  const status = await new Promise((resolve, reject) => {
+    const r = http.request({ host: "127.0.0.1", port: srv.address().port, path: "/v1/messages", method: "POST", headers: { "content-type": "application/json", [TOKEN_HEADER]: tok, "x-agent-group": "g1", "x-session-id": "sess9" } },
+      (res) => { res.resume(); res.on("end", () => resolve(res.statusCode)); });
+    r.on("error", reject);
+    r.end(JSON.stringify({ model: "pass/x", messages: [{ role: "user", content: "prompt-secret" }] }));
+  });
+  assert.strictEqual(status, 200);
+  const activeFiles = fs.readdirSync(path.join(e2e, "ledger", "active"));
+  assert.strictEqual(activeFiles.length, 1);
+  const raw = fs.readFileSync(path.join(e2e, "ledger", "active", activeFiles[0]), "utf8");
+  const ev = JSON.parse(raw.trim().split("\n")[0]);
+  assert.deepStrictEqual([ev.hostId, ev.tenantId, ev.deploymentId, ev.authTokenId, ev.status, ev.provider], ["hive-test", "tenant-z", "depl-z1", "dep-z", 200, "up"]);
+  assert.deepStrictEqual(ev.claimed, { agentGroup: "g1", sessionId: "sess9" });
+  assert.strictEqual(ev.tokens.input, 11);
+  assert.ok(!raw.includes("prompt-secret") && !raw.includes("reply-secret") && !raw.includes(tok), "ledger holds no prompts, replies or tokens");
+  delete process.env.PREFIXROUTER_TOKENS_FILE;
+  srv.close();
+  upstream.close();
+  fs.rmSync(e2e, { recursive: true, force: true });
+  fs.rmSync(root, { recursive: true, force: true });
 }
 
 console.log("all tests passed");

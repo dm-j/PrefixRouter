@@ -28,13 +28,29 @@ function parseFlags(argv) {
 }
 
 const [, , cmd, sub, ...rest] = process.argv;
-const isEndpointCmd = cmd === "endpoint" || cmd === "price" || cmd === "subscription" || cmd === "token";
+const isEndpointCmd = cmd === "endpoint" || cmd === "price" || cmd === "subscription" || cmd === "token" || cmd === "ledger";
 const flags = parseFlags(isEndpointCmd ? rest : [sub, ...rest]);
 
 switch (cmd) {
   case "serve": {
     const config = loadConfig();
     startServer(Number(flags.port) || config.port || 8787, resolveBindHost({ flag: flags.host, config }));
+    break;
+  }
+
+  case "ledger": {
+    const { verifySealed, ledgerSettings } = await import("./lib/ledger.js");
+    if (sub === "verify") {
+      const dir = flags.dir || ledgerSettings(loadConfig())?.dir;
+      if (!dir) { console.error("usage: prefixrouter ledger verify [--dir <ledger dir>]  (or configure ledger.dir)"); process.exit(1); }
+      const { checked, problems } = verifySealed(dir);
+      console.log(`checked ${checked} sealed segment(s); ${problems.length} problem(s)`);
+      for (const p of problems) console.log("  " + p);
+      process.exit(problems.length ? 1 : 0);
+    } else {
+      console.error("usage: prefixrouter ledger verify [--dir <ledger dir>]");
+      process.exit(1);
+    }
     break;
   }
 

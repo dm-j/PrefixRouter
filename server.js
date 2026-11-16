@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./lib/config.js";
 import { authenticate, authMode, identityLog } from "./lib/auth.js";
+import { ledgerSettings, recoverOnStartup, sealDue } from "./lib/ledger.js";
 import { resolveRoute, resolveEndpoint, resolveShape, parseChain } from "./lib/match.js";
 import { toOpenAIRequest, toAnthropicResponse, createStreamTranslator } from "./lib/translate.js";
 import { getProviderTransform } from "./lib/providers/index.js";
@@ -126,6 +127,7 @@ async function forward(req, res, path, body, rule, endpoint, upModel, correlatio
     endpoint: rule.endpoint,
     simpleName: rule.simpleName,
     agentGroup: req.headers["x-agent-group"],
+    sessionId: req.headers["x-session-id"],
     ...identityLog(req),
     target: hostOnly(endpoint.target),
     requestBytes: Buffer.byteLength(outBodyStr),
@@ -288,6 +290,7 @@ async function deliverOpenAI(req, res, rule, endpoint, body, upModel, correlatio
     endpoint: rule.endpoint,
     simpleName: rule.simpleName,
     agentGroup: req.headers["x-agent-group"],
+    sessionId: req.headers["x-session-id"],
     ...identityLog(req),
     target: hostOnly(endpoint.target),
     requestBytes: Buffer.byteLength(oaBodyStr),
@@ -399,7 +402,7 @@ function msgPreview(message) {
 
 async function attemptDelivery(req, res, rule, endpoint, body, upModel, correlationId, senderCorrelationId, sessionId) {
   const model = body.model;
-  const logBase = { correlationId, "sender-correlation-id": senderCorrelationId, model, upstreamModel: upModel, endpoint: rule.endpoint, simpleName: rule.simpleName, agentGroup: req.headers["x-agent-group"], ...identityLog(req) };
+  const logBase = { correlationId, "sender-correlation-id": senderCorrelationId, model, upstreamModel: upModel, endpoint: rule.endpoint, simpleName: rule.simpleName, agentGroup: req.headers["x-agent-group"], sessionId: req.headers["x-session-id"], ...identityLog(req) };
   let lastErr;
   for (let attempt = 0; attempt <= health.RETRY_ATTEMPTS; attempt++) {
     try {
@@ -687,6 +690,17 @@ export function startServer(port, host) {
     res.writeHead(404);
     res.end();
   });
+  // Ledger: seal finished periods (and repair a crashed tail) now, then every 30 s.
+  try {
+    const cfg = loadConfig();
+    if (ledgerSettings(cfg)) {
+      const { sealed } = recoverOnStartup(cfg);
+      if (sealed.length) console.log(`ledger: sealed ${sealed.length} segment(s) left from a previous run`);
+      setInterval(() => { try { sealDue(loadConfig()); } catch (err) { console.error(`ledger seal failed: ${err.message}`); } }, 30_000).unref();
+    }
+  } catch (err) {
+    console.error(`ledger disabled: ${err.message}`);
+  }
   const onListening = () => {
     const a = server.address();
     console.log(`PrefixRouter listening on http://${a.family === "IPv6" ? `[${a.address}]` : a.address}:${a.port}`);

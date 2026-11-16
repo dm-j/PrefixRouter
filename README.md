@@ -282,6 +282,22 @@ prefixrouter token revoke --id depl-a1      # takes effect on the next request, 
 
 A token is a shared secret: anyone who can read it can act as that deployment, and it travels in the clear unless the connection is protected. Keep the router on loopback or a private network, or put TLS in front of it. Mutual TLS is the planned stronger mode (see `docs/HIVE.md`).
 
+## Inference ledger (optional, sealed segments)
+
+Off by default. To keep an append-only, per-host record of inference usage for accounting, set `"ledger": { "dir": "/path", "hostId": "hive", "segmentMinutes": 60 }` in `config.json` (or `PREFIXROUTER_LEDGER_DIR` and `PREFIXROUTER_HOST_ID`). One router per ledger directory.
+
+```
+<dir>/active/20261114T1200Z.jsonl                            being written; do not replicate
+<dir>/sealed/hosts/<hostId>/2026/11/14/1200.jsonl            immutable, complete
+<dir>/sealed/hosts/<hostId>/2026/11/14/1200.manifest.json    sha256, byte and event counts
+```
+
+Each completed request, failed attempt and upstream error is one JSON line with a unique `eventId` (retries are separate events): host, verified tenant/deployment/token id (when token authentication is on), what the caller merely *claimed* (`claimed.agentGroup`, `claimed.sessionId`), model, provider, status, latency, token counts including cache classes, and an *estimated* cost. Never message content, replies or tokens.
+
+When a segment's UTC period ends it is fsynced, hashed, made read-only and renamed into `sealed/` (manifest first, segment last, so a visible segment is complete). After a crash a partial last line is dropped and counted in the manifest. Replicate only `sealed/`; import by `eventId` to be idempotent. `prefixrouter ledger verify [--dir <dir>]` checks every sealed segment against its manifest.
+
+Costs are estimates from the router's own prices, not invoices. A ledger write failure is logged to stderr and does not fail the request. Segment signatures (tamper evidence) are not implemented.
+
 ## Debugging: dumping the last request
 
 By default nothing is dumped. To inspect the last outgoing OpenAI-shaped request body while debugging, set `PREFIXROUTER_DEBUG_LAST_REQUEST=<file>`. It is written with mode 0600 and overwritten on every request. It contains the full prompt, so use a private location and turn it off afterwards. (Older versions wrote it unconditionally to a fixed file under `/tmp`.)
