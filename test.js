@@ -1011,12 +1011,21 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   assert.strictEqual(segmentStart(day(12, 34), 15).toISOString(), "2026-11-14T12:30:00.000Z");
 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "prefixrouter-ledger-"));
+  function root_for_settings() { return root; }
   const cfg = { ledger: { dir: root, hostId: "hive" } };
   const line = (extra = {}) => ({
     "timestamp-utc": day(12, 10).toISOString(), logtype: "request-stats", correlationId: "c1", model: "oa/m", upstreamModel: "m",
     endpoint: "oa", status: 200, ttftMs: 40, ttcMs: 900, tokens: { inputTokens: 10, cacheReadInputTokens: 3, cacheCreationInputTokens: 2, outputTokens: 7 },
     costUsd: 0.001, tenantId: "tenant-a", deploymentId: "depl-a1", authTokenId: "dep-a", agentGroup: "claimed-group", sessionId: "s1", ...extra,
   });
+
+  // a fixed identity for a single-tenant instance fills in when there is no verified token identity
+  assert.throws(() => ledgerSettings({ ledger: { dir: "/x", hostId: "h", identity: { tenantId: "Bad Id" } } }, {}), /identity.tenantId/);
+  const withId = toLedgerEvent({ "timestamp-utc": "t", logtype: "request-stats" }, "hive", { tenantId: "user-a", deploymentId: "depl-a" });
+  assert.deepStrictEqual([withId.tenantId, withId.deploymentId], ["user-a", "depl-a"], "static identity applies when the request is unauthenticated");
+  const verified = toLedgerEvent({ "timestamp-utc": "t", logtype: "request-stats", tenantId: "from-token", deploymentId: "d-token" }, "hive", { tenantId: "user-a", deploymentId: "depl-a" });
+  assert.deepStrictEqual([verified.tenantId, verified.deploymentId], ["from-token", "d-token"], "a verified token identity takes precedence");
+  assert.deepStrictEqual(ledgerSettings({ ledger: { dir: root_for_settings(), hostId: "h", identity: { tenantId: "u1" } } }, {}).identity, { tenantId: "u1" });
 
   // disabled: nothing is written
   recordLedger(line(), {}, day(12, 10));

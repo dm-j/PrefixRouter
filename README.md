@@ -303,6 +303,8 @@ Each completed request, failed attempt and upstream error is one JSON line with 
 
 When a segment's UTC period ends it is fsynced, hashed, made read-only and renamed into `sealed/` (manifest first, segment last, so a visible segment is complete). After a crash a partial last line is dropped and counted in the manifest. Replicate only `sealed/`; import by `eventId` to be idempotent. `prefixrouter ledger verify [--dir <dir>]` checks every sealed segment against its manifest.
 
+For a single-tenant instance without token authentication, set `"ledger": { ..., "identity": { "tenantId": "user-a", "deploymentId": "depl-a" } }` and every event carries that identity (a verified token identity takes precedence).
+
 Costs are estimates from the router's own prices, not invoices. A ledger write failure is logged to stderr and does not fail the request. Segment signatures (tamper evidence) are not implemented.
 
 ## Debugging: dumping the last request
