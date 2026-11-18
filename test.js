@@ -717,6 +717,103 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   fs.unlinkSync(tmp);
 }
 
+// /cache-status with a plan: the caller describes the request it intends to send and the router answers ok or cut,
+// from the cache state, the price cliff, the cold-cut size and the measured tokens per unit.
+{
+  const { adviseFromPlan, planUnits } = await import("./lib/cachePlan.js");
+  const base = { cache: "live", calibration: null };
+  assert.deepStrictEqual(adviseFromPlan({ ...base, units: 100 }), { units: 100, estTokens: 100, tokensPerUnit: 1, ratioSource: "default", samples: 0, cliffTokens: null, cliffMargin: null, limitTokens: null, advice: "ok", reason: null }, "no cliff, no cold cut: always ok, no headroom claimed");
+  const cliff = { cliffTokens: 1000, coldCutUnits: 400 };
+  assert.strictEqual(adviseFromPlan({ ...base, ...cliff, units: 500 }).advice, "ok", "warm and under the cliff");
+  assert.strictEqual(adviseFromPlan({ ...base, ...cliff, units: 500 }).headroomUnits, 400, "headroom up to the margin (900)");
+  const warmOver = adviseFromPlan({ ...base, ...cliff, units: 950 });
+  assert.deepStrictEqual([warmOver.advice, warmOver.reason, warmOver.maxUnits], ["cut", "over-cliff", 900], "warm but over the cliff: cut to the margin");
+  const coldMid = adviseFromPlan({ ...base, cache: "expired", ...cliff, units: 500 });
+  assert.deepStrictEqual([coldMid.advice, coldMid.reason, coldMid.maxUnits], ["cut", "cold", 400], "cold and above coldCutUnits: cut to it");
+  const coldOver = adviseFromPlan({ ...base, cache: "expired", ...cliff, units: 950 });
+  assert.deepStrictEqual([coldOver.advice, coldOver.reason, coldOver.maxUnits], ["cut", "cold-over-cliff", 400], "cold and over the cliff: the tighter limit");
+  assert.strictEqual(adviseFromPlan({ ...base, cache: "expired", cliffTokens: 1000, units: 500 }).advice, "ok", "cold is no reason to cut when coldCutUnits is unset");
+  assert.strictEqual(adviseFromPlan({ ...base, cliffTokens: 1000, cliffMargin: 0.5, units: 600 }).advice, "cut", "cliffMargin applies");
+  const m = adviseFromPlan({ cache: "live", units: 460, cliffTokens: 1000, calibration: { ratio: 2, samples: 10 } });
+  assert.deepStrictEqual([m.ratioSource, m.estTokens, m.advice, m.maxUnits], ["measured", 920, "cut", 450], "measured tokens per unit scale the estimate and the limit");
+  assert.strictEqual(adviseFromPlan({ cache: "live", units: 400, cliffTokens: 1000, calibration: { ratio: 2, samples: 2 } }).ratioSource, "default", "too few samples: the default is used, not a noisy ratio");
+  assert.strictEqual(planUnits({ bytes: 4001 }), 1001);
+  assert.strictEqual(planUnits({ body: { messages: [{ role: "user", content: "x".repeat(4000) }] } }) >= 1000, true);
+  for (const bad of [null, "x", [], {}, { units: -1 }, { units: "5" }, { units: 1, bytes: 1 }, { body: [] }]) assert.throws(() => planUnits(bad), undefined, JSON.stringify(bad));
+
+  const { configProblems } = await import("./lib/config.js");
+  assert.deepStrictEqual(configProblems({ endpoints: { a: { priceCliffTokens: 100000, cliffMargin: 0.9, coldCutUnits: 4000 } } }), []);
+  assert.strictEqual(configProblems({ endpoints: { a: { priceCliffTokens: -1 } } }).length, 1);
+  assert.strictEqual(configProblems({ endpoints: { a: { cliffMargin: 1.5 } } }).length, 1);
+  assert.strictEqual(configProblems({ rules: [{ match: "a", endpoint: "b", coldCutUnits: "lots" }] }).length, 1);
+
+  function post(port, requestPath, body, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const req = http.request({ port, path: requestPath, method: "POST", headers: { "content-type": "application/json", ...headers } }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
+    });
+  }
+  const upstream = http.createServer((req, res) => {
+    req.on("data", () => {});
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ id: "x", type: "message", role: "assistant", content: [{ type: "text", text: "ok" }], model: "x", stop_reason: "end_turn", usage: { input_tokens: 150, cache_read_input_tokens: 50, cache_creation_input_tokens: 0, output_tokens: 3 } }));
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, resolve));
+  const tmpPlan = path.join(os.tmpdir(), `prefixrouter-cacheplan-test-${process.pid}.json`);
+  process.env.PREFIXROUTER_CONFIG = tmpPlan;
+  const { saveConfig } = await import("./lib/config.js");
+  saveConfig({
+    port: 0,
+    endpoints: { up: { target: `http://localhost:${upstream.address().port}`, shapes: ["anthropic"], cacheTtlMs: 60_000, priceCliffTokens: 1000, cliffMargin: 0.9, coldCutUnits: 400 } },
+    rules: [{ match: "up/*", endpoint: "up", stripPrefix: true }],
+  });
+  const { startServer } = await import("./server.js");
+  const srv = startServer(0);
+  await new Promise((resolve) => srv.on("listening", resolve));
+  const port = srv.address().port;
+  const h = { "x-session-id": "plan1" };
+  const ask = (plan, headers = h) => post(port, "/cache-status", { model: "up/x", ...(plan ? { plan } : {}) }, headers);
+
+  const cold = await ask({ units: 100 });
+  assert.deepStrictEqual([cold.body.cache, cold.body.ageMs, cold.body.ttlMs], ["expired", null, 60_000], "ageMs is null before any send; ttlMs is reported");
+  assert.deepStrictEqual([cold.body.plan.advice, cold.body.plan.ratioSource, cold.body.plan.estTokens], ["ok", "default", 100]);
+  const coldCut = (await ask({ units: 500 })).body;
+  assert.deepStrictEqual([coldCut.cache, coldCut.plan.advice, coldCut.plan.reason, coldCut.plan.maxUnits], ["expired", "cut", "cold", 400]);
+  assert.strictEqual((await ask(undefined)).body.plan, undefined, "no plan asked, none answered");
+
+  await post(port, "/v1/messages", { model: "up/x", messages: [{ role: "user", content: "hi" }] }, h);
+  const warm = (await ask({ units: 500 })).body;
+  assert.deepStrictEqual([warm.cache, warm.plan.advice, warm.plan.headroomUnits], ["live", "ok", 400]);
+  assert.strictEqual(typeof warm.ageMs, "number");
+  const warmCut = (await ask({ units: 950 })).body;
+  assert.deepStrictEqual([warmCut.cache, warmCut.plan.advice, warmCut.plan.reason, warmCut.plan.maxUnits], ["live", "cut", "over-cliff", 900], "warm but over the cliff stays 'live' and says cut");
+  assert.strictEqual((await ask({ bytes: 4000 })).body.plan.units, 1000);
+  assert.strictEqual((await ask({ body: { messages: [{ role: "user", content: "y".repeat(4000) }] } })).body.plan.advice, "cut", "a body over the cliff is measured and cut");
+  for (const bad of [{ units: -1 }, { units: 1, bytes: 1 }, "x", {}]) assert.strictEqual((await ask(bad)).status, 400, `bad plan ${JSON.stringify(bad)} is a 400`);
+
+  // calibration: five more requests with usage; the router now measures tokens per unit for this route
+  for (let i = 0; i < 5; i++) await post(port, "/v1/messages", { model: "up/x", messages: [{ role: "user", content: "hello there ".repeat(10 + i) }] }, h);
+  const { tokensPerUnit } = await import("./lib/db.js");
+  let cal;
+  for (let i = 0; i < 40 && !(cal = tokensPerUnit("up", "x")).samples >= 5; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(cal.samples >= 5 && cal.ratio > 0, `calibration has samples (${JSON.stringify(cal)})`);
+  const measured = (await ask({ units: 100 })).body.plan;
+  assert.strictEqual(measured.ratioSource, "measured");
+  assert.ok(Math.abs(measured.tokensPerUnit - cal.ratio) < 0.001, "the router reports the ratio it measured");
+  assert.strictEqual(measured.estTokens, Math.ceil(100 * measured.tokensPerUnit));
+
+  srv.close();
+  upstream.close();
+  fs.unlinkSync(tmpPlan);
+}
+
 // cache probes: ollama-ps / lmstudio-state against fake local servers, fallback to ttl when a
 // probe can't tell, and selection + key wiring through /cache-status
 {
@@ -789,7 +886,10 @@ assert.strictEqual((par.match(/"type":"content_block_stop"/g) || []).length, 2);
   loaded = [{ id: "gemma:e4b", expires_at: soon }];
   await post("/v1/messages", { model: "loc/gemma:e4b", messages: [{ role: "user", content: "hi" }] }, h); // send by the direct name
   await new Promise((r) => setTimeout(r, 20)); // past the endpoint's 1ms ttl: only the probe can say live
-  assert.deepStrictEqual(await post("/cache-status", { model: "alias/gemma" }, h), { model: "alias/gemma", cache: "live", probe: "ollama-ps" }, "alias and direct name share cache state, and the endpoint's probe ignores the ttl");
+  {
+    const a = await post("/cache-status", { model: "alias/gemma" }, h);
+    assert.deepStrictEqual({ model: a.model, cache: a.cache, probe: a.probe }, { model: "alias/gemma", cache: "live", probe: "ollama-ps" }, "alias and direct name share cache state, and the endpoint's probe ignores the ttl");
+  }
   assert.strictEqual((await post("/cache-status", { model: "ttlonly/gemma:e4b" }, h)).probe, "ttl", "a rule's cacheProbe overrides the endpoint's");
   await post("/v1/messages", { model: "longttl/gemma:e4b", messages: [{ role: "user", content: "hi" }] }, h);
   await new Promise((r) => setTimeout(r, 20)); // past the endpoint's 1ms ttl, inside the rule's 60s one

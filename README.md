@@ -238,6 +238,27 @@ How "live" is decided is the `cacheProbe` setting, on a rule (wins) or an endpoi
 - `ollama-ps` — for local Ollama, whose cache lives while the model stays loaded: live = this session sent the model **and** `GET /api/ps` still lists it with a future `expires_at` (its keep-alive unload time). No timer, so an idle hour doesn't invalidate it, while an eviction to load another model does. `:cloud` models aren't local and use `ttl`.
 - `lmstudio-state` — the same using LM Studio's `/api/v0/models` `state: "loaded"`.
 
+**Telling the router what you plan to send.** Add `"plan"` to the request body and the answer also says what to do about it:
+
+```json
+POST /cache-status   x-session-id: sess1
+{"model": "role/conversational-agent", "plan": {"units": 150000}}
+
+{"model": "role/conversational-agent", "cache": "live", "probe": "ttl", "ageMs": 42000, "ttlMs": 300000,
+ "plan": {"units": 150000, "estTokens": 148500, "tokensPerUnit": 0.99, "ratioSource": "measured", "samples": 200,
+          "cliffTokens": 100000, "cliffMargin": 0.9, "limitTokens": 90000, "advice": "cut", "reason": "over-cliff", "maxUnits": 90909}}
+```
+
+`plan` is exactly one of `{"units": N}` (the router's size measure, `ceil(bytes / 4)`), `{"bytes": N}`, or `{"body": {...}}` (the Anthropic-shaped request, measured by the same code that writes the context breakdown). The answer always keeps `cache` truthful (`live`/`expired`) and puts the decision beside it: `advice` is `ok` or `cut`; `reason` is `cold`, `over-cliff` or `cold-over-cliff`; `maxUnits` is the size to cut to; on `ok` with a cliff configured, `headroomUnits` is how much more could be sent. The router only says how much; the caller decides what to cut. `ageMs` (since this session last sent this model; `null` if never) and `ttlMs` are always in the answer.
+
+How it decides: `estTokens` is the planned units times the **measured tokens per unit** for this provider and upstream model (the same figure as the `tokens/unit` column of `prefixrouter context`, from the last 200 requests in 7 days whose responses reported usage; with fewer than 5 samples it uses 1, and `ratioSource` says `default`). Per rule (wins) or endpoint:
+
+- `priceCliffTokens` — the input size above which the provider reprices the whole request (Claude Haiku: 100000). Unset means no cliff.
+- `cliffMargin` — the fraction of the cliff to stay under; default 0.9, because token counts are estimates.
+- `coldCutUnits` — when the cache is cold, the largest request worth sending as is. For a model whose cached input is very cheap, the cold fill is the expensive part, so this is how small to make it. Unset means never cut because of coldness.
+
+`cut` is advised when the estimate exceeds the cliff after the margin (warm or cold), or the cache is cold and the plan exceeds `coldCutUnits`; with both, `maxUnits` is the tighter limit. A plan that is not exactly one of the three forms is a 400.
+
 A probe that can't reach its server or recognize the model answers "unknown" and the response falls back to `ttl` (the `probe` field says which one answered). Neither local server exposes real cache contents, so "loaded" is a proxy: another session could have overwritten your slot. Ollama unloads idle models after ~5 minutes unless `OLLAMA_KEEP_ALIVE` (or the request's `keep_alive`) says otherwise; raise it if you want caches to outlive idle periods.
 
 ### Request context breakdown (`context`)

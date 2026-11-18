@@ -12,11 +12,12 @@ import { getProviderTransform } from "./lib/providers/index.js";
 import { logRequest, hostOnly, LEVEL, readTodayEvents, LOG_DIR } from "./lib/log.js";
 import { extractUsage } from "./lib/usage.js";
 import { breakdownBody } from "./lib/breakdown.js";
-import { recordContext } from "./lib/db.js";
+import { recordContext, tokensPerUnit } from "./lib/db.js";
 import { extractContentMimeTypes, unsupportedMimeTypes } from "./lib/capability.js";
 import * as health from "./lib/health.js";
 import * as cacheState from "./lib/cacheState.js";
 import { checkCache } from "./lib/cacheProbes.js";
+import { adviseFromPlan, planUnits } from "./lib/cachePlan.js";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
@@ -589,19 +590,32 @@ async function handleCacheStatus(req, res, config, correlationId, sessionId) {
   if (!links.length || !sessionId) {
     return sendError(res, 400, `Request requires "model" in the body and an "x-session-id" header`, correlationId);
   }
+  // Optional: the request the caller plans to send. Validated before anything is probed.
+  let units;
+  if (body.plan !== undefined) {
+    try { units = planUnits(body.plan); } catch (err) { return sendError(res, 400, err.message, correlationId); }
+  }
   for (const model of links) {
     const { rule, endpoint, upModel, error } = route({ model }, config);
     if (error) continue;
     if (!health.isAvailable(model)) continue;
-    const { probe, cache } = await checkCache({
-      probe: rule.cacheProbe ?? endpoint.cacheProbe,
-      endpoint,
-      upModel,
-      lastSent: cacheState.lastSent(sessionId, cacheState.cacheKey(rule.endpoint, upModel)),
-      ttlMs: rule.cacheTtlMs ?? endpoint.cacheTtlMs ?? cacheState.DEFAULT_TTL_MS,
-    });
+    const key = cacheState.cacheKey(rule.endpoint, upModel);
+    const lastSent = cacheState.lastSent(sessionId, key);
+    const ttlMs = rule.cacheTtlMs ?? endpoint.cacheTtlMs ?? cacheState.DEFAULT_TTL_MS;
+    const { probe, cache } = await checkCache({ probe: rule.cacheProbe ?? endpoint.cacheProbe, endpoint, upModel, lastSent, ttlMs });
+    const answer = { model, cache, probe, ageMs: lastSent === undefined ? null : Date.now() - lastSent, ttlMs };
+    if (units !== undefined) {
+      let calibration = null;
+      try { calibration = tokensPerUnit(rule.endpoint, upModel); } catch (err) { console.error("calibration failed:", err.message); }
+      answer.plan = adviseFromPlan({
+        units, cache, calibration,
+        cliffTokens: rule.priceCliffTokens ?? endpoint.priceCliffTokens,
+        cliffMargin: rule.cliffMargin ?? endpoint.cliffMargin,
+        coldCutUnits: rule.coldCutUnits ?? endpoint.coldCutUnits,
+      });
+    }
     res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ model, cache, probe }));
+    return res.end(JSON.stringify(answer));
   }
   return sendError(res, 503, `No available model in chain "${links.join(" => ")}"`, correlationId);
 }
